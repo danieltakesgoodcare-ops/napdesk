@@ -132,6 +132,7 @@
     <span>Model</span><select id="agentModel"></select>
     <input type="text" class="grow" id="workspace" placeholder="Project folder, e.g. C:\Users\you\Projects\my-app">
     <button id="pickFolder">Pick folder</button>
+    <button id="openGoose" title="Opens Goose, a stronger free coding agent, in its own window in this folder. Claude checks its work too.">Open Goose here</button>
     <label class="chk"><input type="checkbox" id="autoWrite"> Auto-approve file edits</label>
     <label class="chk"><input type="checkbox" id="autoRun"> Auto-approve commands</label>
   </div>
@@ -279,7 +280,7 @@ function renderSession() {
   let grid = null;
   for (const e of session.log) {
     if (e.kind === "note") { addMsg(tab, "note", "Note for Claude · " + e.t, e.text); continue; }
-    if (e.kind === "claude") { addMsg(pane(e.mode || "chat") ? (e.mode || "chat") : "chat", "claude", "Claude replied · " + e.t, e.text); continue; }
+    if (e.kind === "claude") { const m = ["chat", "askall", "agent"].includes(e.mode) ? e.mode : "chat"; clearEmpty(m); addMsg(m, "claude", "Claude replied · " + e.t, e.text); continue; }
     if (e.mode === "askall") {
       if (e.kind === "user") { addMsg("askall", "user", "You · " + e.t, e.text); grid = document.createElement("div"); grid.className = "grid"; pane("askall").appendChild(grid); }
       else addMsg("askall", "", e.model, e.text, grid);
@@ -557,6 +558,10 @@ $("#input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shi
 $("#newSess").onclick = () => { if (!busy) newSession(); };
 $("#undoBtn").onclick = undoSession;
 $("#pickFolder").onclick = async () => { const { folder } = await api("/pickfolder"); if (folder) { $("#workspace").value = folder.replace(/\//g, "\\"); session.workspace = $("#workspace").value; } };
+$("#openGoose").onclick = async () => {
+  try { const r = await api("/goose/open", { folder: $("#workspace").value.trim() }); setStatus(r.error || r.result); }
+  catch (e) { setStatus("Couldn't open Goose: " + e.message); }
+};
 $("#workspace").onchange = () => { session.workspace = $("#workspace").value.trim(); };
 $("#addNote").onclick = () => {
   const t = $("#noteText").value.trim(); if (!t) return;

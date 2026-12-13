@@ -397,7 +397,10 @@ def claude_reply(sid: str, text: str, finished: bool = False) -> dict:
         f = session_file(sid)
         s = json.loads(f.read_text("utf-8-sig"))
         stamp = datetime.now().strftime("%m/%d/%Y, %I:%M:%S %p")
-        s.setdefault("log", []).append({"kind": "claude", "mode": "chat", "t": stamp, "text": text})
+        # answer on the tab where Daniel last wrote (chat, askall or agent)
+        mode = next((e.get("mode") for e in reversed(s.get("log", []))
+                     if e.get("kind") in ("note", "user") and e.get("mode") in ("chat", "askall", "agent")), "chat")
+        s.setdefault("log", []).append({"kind": "claude", "mode": mode, "t": stamp, "text": text})
         s["status"] = "checked"
         atomic_write(f, json.dumps(s, indent=1))
         atomic_write(f.with_suffix(".md"), render_markdown(s), encoding="utf-8-sig")
@@ -424,6 +427,12 @@ def claude_status() -> dict:
                     waiting += 1
             except (OSError, ValueError):
                 continue
+    for f in SESSIONS.glob("goose_*.md") if SESSIONS.is_dir() else []:
+        try:
+            if "status: needs-claude-check" in f.read_text("utf-8-sig")[:600]:
+                waiting += 1
+        except OSError:
+            continue
     inbox = QUEUE / "inbox"
     info["waiting"] = waiting
     info["jobsQueued"] = len(list(inbox.glob("*.txt"))) if inbox.is_dir() else 0
@@ -496,6 +505,22 @@ def list_sessions():
         except Exception:
             continue
     return out
+
+
+def open_goose(folder: str) -> dict:
+    """Open Goose (Block's free coding agent, same local models) in its own terminal
+    window in the project folder. Goose asks for approval there before risky steps,
+    and the 'Goose to Claude Queue' task copies its sessions here for Claude to check."""
+    exe = shutil.which("goose")
+    if not exe:
+        return {"error": "Goose isn't installed. Get it from https://block.github.io/goose/ (free), then try again."}
+    p = Path(folder or "").expanduser()
+    if not folder or not p.is_dir():
+        return {"error": "Pick a project folder first (the box next to 'Pick folder')."}
+    flags = 0x00000010 if os.name == "nt" else 0  # CREATE_NEW_CONSOLE: Goose gets its own window
+    subprocess.Popen([exe, "session"], cwd=str(p.resolve()), creationflags=flags)
+    log.info("Opened Goose in %s", p)
+    return {"result": f"Goose opened in a new window in {p}. Its work is sent to Claude to check."}
 
 
 def pick_folder():
@@ -591,6 +616,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(undo_session(data.get("id")))
             if self.path == "/claude/status":
                 return self._json(claude_status())
+            if self.path == "/goose/open":
+                return self._json(open_goose(data.get("folder", "")))
             if self.path == "/pickfolder":
                 return self._json({"folder": pick_folder()})
             if self.path == "/models":

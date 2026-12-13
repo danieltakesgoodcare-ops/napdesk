@@ -4,6 +4,8 @@
 
 Nap Desk is a small app that runs on your own computer. When Claude (or any cloud assistant) hits its usage limit, you open Nap Desk and keep going with the free models on your machine through [Ollama](https://ollama.com). Everything you do in it is saved as a plain file, so when the cloud assistant is back it can read what happened, fix what the small models got wrong, and finish the job.
 
+**▶ [Watch the 1-minute how-to video](https://danieltakesgoodcare-ops.github.io/napdesk/)** ([direct link](docs/how-to.mp4))
+
 ![Nap Desk](docs/screenshot.png)
 
 ## What it does
@@ -38,6 +40,8 @@ Nap Desk is a small app that runs on your own computer. When Claude (or any clou
   `python napdesk.py reply <session id> <reply.txt> [--done]` and its answer appears in purple inside that session, even while the page is open.
   `--done` moves the finished session to `ClaudeQueue\completed\sessions` (it reopens if you write in it again).
 - After each check it runs `python napdesk.py checked "<summary>"`, and the box at the top left shows when it last checked, what's waiting, and how many jobs it left in the queue for the local models.
+
+- **Open Goose here** (Code agent tab) opens [Goose](https://block.github.io/goose/), a stronger free coding agent, in its own terminal window in the project folder, on the same local models. Goose asks before risky steps.
 
 Nothing is sent anywhere except to Ollama on your own computer.
 

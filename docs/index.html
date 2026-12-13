@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nap Desk: free AI models on your own computer</title>
+<meta name="description" content="Nap Desk is a free, open-source desk for local AI models (Ollama): chat, ask every model at once, and a code agent. Everything is saved for your cloud assistant to check.">
+<style>
+  :root { color-scheme: dark; --bg: #101218; --panel: #171a21; --line: #2a2f3a; --text: #e6e8ee; --dim: #a3a9b8; --accent: #8ab4ff; --purple: #b9a3ff; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 17px/1.6 "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 48px 20px 64px; }
+  h1 { font-size: 44px; margin: 0 0 4px; }
+  .lead { color: var(--dim); font-size: 20px; margin: 0 0 28px; }
+  video { width: 100%; border: 1px solid var(--line); border-radius: 12px; background: #000; }
+  .btns { display: flex; gap: 12px; flex-wrap: wrap; margin: 24px 0 36px; }
+  .btn { display: inline-block; padding: 11px 18px; border-radius: 10px; border: 1px solid var(--line); color: var(--text); text-decoration: none; font-weight: 600; }
+  .btn.primary { background: var(--accent); color: #0b0d12; border-color: var(--accent); }
+  h2 { font-size: 24px; margin: 36px 0 10px; }
+  ol, ul { padding-left: 22px; } li { margin: 6px 0; }
+  code { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; font-size: 15px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 14px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .card b { color: var(--accent); }
+  .card.claude b { color: var(--purple); }
+  footer { color: var(--dim); font-size: 14px; margin-top: 48px; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Nap Desk</h1>
+  <p class="lead">Free AI models on your own computer, for when your cloud AI is out of usage. Everything is saved so your cloud assistant can check it later.</p>
+
+  <video controls preload="metadata" poster="how-to-poster.png" src="how-to.mp4"></video>
+
+  <div class="btns">
+    <a class="btn primary" href="https://github.com/danieltakesgoodcare-ops/napdesk/archive/refs/heads/main.zip">Download (Windows)</a>
+    <a class="btn" href="https://github.com/danieltakesgoodcare-ops/napdesk">Code on GitHub</a>
+    <a class="btn" href="how-to.mp4" download>Save the video</a>
+  </div>
+
+  <h2>What it does</h2>
+  <div class="grid">
+    <div class="card"><b>Chat</b><br>Pick a local model and ask anything. Free and private.</div>
+    <div class="card"><b>Ask all models</b><br>Every installed model answers the same question, side by side.</div>
+    <div class="card"><b>Code agent</b><br>Reads, edits and runs code in a folder you pick. You approve each step, and Undo puts files back.</div>
+    <div class="card claude"><b>Send to Claude</b><br>Leave a note; your cloud assistant checks the work and answers right in the session.</div>
+    <div class="card"><b>Open Goose here</b><br>Opens Goose, a stronger free coding agent, in its own window, on the same local models.</div>
+    <div class="card"><b>Stays local</b><br>Only talks to Ollama on your own computer. Publishing commands never run from here.</div>
+  </div>
+
+  <h2>Install (one time)</h2>
+  <ol>
+    <li>Install <a href="https://ollama.com">Ollama</a> (free), then pull a model: <code>ollama pull qwen3:4b</code></li>
+    <li>Install <a href="https://www.python.org/downloads/">Python 3</a>.</li>
+    <li>Download Nap Desk (button above), unzip it, and double-click <code>napdesk.cmd</code>. It opens in your browser.</li>
+    <li>Optional: install <a href="https://block.github.io/goose/">Goose</a> to use the "Open Goose here" button.</li>
+  </ol>
+
+  <footer>Free and open source (MIT). Made by Daniel Johnson.</footer>
+</main>
+</body>
+</html>

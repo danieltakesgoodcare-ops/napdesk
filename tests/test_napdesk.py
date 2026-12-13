@@ -358,6 +358,26 @@ class NapDeskTests(unittest.TestCase):
         self.assertIn("claude", kinds)
         self.assertEqual(len(kinds), 3)
 
+    def test_claude_answers_on_the_tab_the_note_came_from(self):
+        sid = "claudetab"
+        napdesk.save_session({"id": sid, "title": "Q", "status": "needs-claude-check",
+                              "log": [{"kind": "note", "mode": "agent", "t": "1", "text": "check the fix"}]})
+        s = napdesk.claude_reply(sid, "Looks right")
+        self.assertEqual(s["log"][-1]["mode"], "agent")
+
+    def test_open_goose_checks_folder_and_opens_in_it(self):
+        from unittest import mock
+        with mock.patch.object(napdesk.shutil, "which", return_value=None):
+            self.assertIn("isn't installed", napdesk.open_goose(str(TMP))["error"])
+        with mock.patch.object(napdesk.shutil, "which", return_value="goose.exe"), \
+                mock.patch.object(napdesk.subprocess, "Popen") as popen:
+            self.assertIn("Pick a project folder", napdesk.open_goose(str(TMP / "nope"))["error"])
+            popen.assert_not_called()
+            self.assertIn("result", napdesk.open_goose(str(TMP)))
+            args, kw = popen.call_args
+            self.assertEqual(args[0], ["goose.exe", "session"])
+            self.assertEqual(Path(kw["cwd"]), TMP.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()
