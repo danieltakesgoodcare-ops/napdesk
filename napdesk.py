@@ -1,0 +1,666 @@
+"""Nap Desk: one place to use every local model (chat, ask-all, coding agent)
+while Claude is out of usage. Everything is saved to ClaudeQueue\\sessions so
+Claude can review it later.
+
+Run:  python napdesk.py   (or double-click the Nap Desk desktop icon)
+Only standard-library Python; talks to Ollama on this computer only.
+"""
+import json
+import logging
+import logging.handlers
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import webbrowser
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+VERSION = "1.1"
+PORT = int(os.environ.get("NAPDESK_PORT", "8765"))
+HERE = Path(__file__).resolve().parent
+QUEUE = Path(os.environ.get("NAPDESK_HOME") or (Path.home() / "ClaudeQueue"))
+SESSIONS = QUEUE / "sessions"
+OLLAMA = "http://127.0.0.1:11434"
+TOKEN = secrets.token_hex(16)
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".idea", ".vs"}
+MAX_READ = 120_000
+MAX_BODY = 32 * 1024 * 1024          # biggest request the page may send
+MAX_SEARCH_FILES = 5000              # search stops after this many files
+CMD_TIMEOUT = 180                    # seconds a command may run
+NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+NEW_GROUP = 0x00000200 if os.name == "nt" else 0   # CREATE_NEW_PROCESS_GROUP
+
+log = logging.getLogger("napdesk")
+
+
+def setup_logging():
+    """pythonw has no console, so every error goes to ClaudeQueue\\napdesk.log."""
+    try:
+        QUEUE.mkdir(parents=True, exist_ok=True)
+        h = logging.handlers.RotatingFileHandler(QUEUE / "napdesk.log", maxBytes=1_000_000,
+                                                 backupCount=2, encoding="utf-8")
+        h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        log.addHandler(h)
+        log.setLevel(logging.INFO)
+    except OSError:
+        pass
+
+
+def atomic_write(path: Path, text: str, encoding="utf-8"):
+    """Write to a temp file, then swap it in, so a crash never leaves half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    tmp.write_text(text, encoding=encoding, newline="")
+    for attempt in range(6):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:  # Windows: someone (antivirus, the worker) has it open
+            if attempt == 5:
+                tmp.unlink(missing_ok=True)
+                raise
+            time.sleep(0.2 * (attempt + 1))
+
+
+# ---------- helpers ----------
+def inside(root: str, rel: str) -> Path:
+    """Resolve rel under root; refuse anything outside the project folder."""
+    base = Path(root).resolve()
+    if not base.is_dir():
+        raise ValueError(f"Project folder not found: {root}")
+    p = (base / (rel or ".")).resolve()
+    if p != base and base not in p.parents:
+        raise ValueError("That path is outside the project folder.")
+    return p
+
+
+def safe_id(s: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_\-]", "", s or "")[:80]
+
+
+def ollama_up() -> bool:
+    try:
+        with urllib.request.urlopen(OLLAMA + "/api/tags", timeout=3):
+            return True
+    except Exception:
+        return False
+
+
+_ollama_lock = threading.Lock()
+
+
+def ensure_ollama() -> bool:
+    """Start Ollama if it isn't running. The lock stops two requests from
+    starting two copies of it at the same time."""
+    if ollama_up():
+        return True
+    with _ollama_lock:
+        if ollama_up():  # another request started it while we waited
+            return True
+        log.info("Ollama not answering; starting 'ollama serve'")
+        try:
+            subprocess.Popen(["ollama", "serve"], creationflags=NO_WINDOW,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            log.error("Could not start Ollama: %s", e)
+            return False
+        for _ in range(30):
+            time.sleep(1)
+            if ollama_up():
+                return True
+    log.error("Ollama did not come up within 30 seconds")
+    return False
+
+
+# ---------- tools for the coding agent ----------
+def tool_list(root, path=".", **_):
+    base = inside(root, path)
+    out, count = [], 0
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        rel = Path(dirpath).relative_to(Path(root).resolve())
+        depth = len(rel.parts) - len(Path(path).parts) if path not in (".", "") else len(rel.parts)
+        if depth > 3:
+            dirnames[:] = []
+            continue
+        for f in sorted(filenames):
+            out.append(str((rel / f).as_posix()))
+            count += 1
+            if count >= 400:
+                out.append("... (list cut at 400 files)")
+                return "\n".join(out)
+    return "\n".join(out) or "(empty folder)"
+
+
+def tool_read(root, path, **_):
+    p = inside(root, path)
+    if not p.is_file():
+        return f"No file at {path}"
+    data = p.read_bytes()[:MAX_READ]
+    text = data.decode("utf-8-sig", errors="replace")
+    if len(data) == MAX_READ:
+        text += "\n... (file cut off here)"
+    return text
+
+
+def tool_search(root, pattern, **_):
+    base = Path(root).resolve()
+    try:
+        rx = re.compile(pattern, re.I)
+    except re.error:
+        rx = re.compile(re.escape(pattern), re.I)
+    hits, scanned = [], 0
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for f in filenames:
+            fp = Path(dirpath) / f
+            scanned += 1
+            if scanned > MAX_SEARCH_FILES:
+                return ("\n".join(hits) + "\n" if hits else "") + \
+                    f"... (stopped after {MAX_SEARCH_FILES} files; search a smaller folder or a more exact pattern)"
+            try:
+                if fp.stat().st_size > 1_000_000:
+                    continue
+                raw = fp.read_bytes()
+                if b"\0" in raw[:4096]:  # skip binary files
+                    continue
+                for i, line in enumerate(raw.decode("utf-8", errors="ignore").splitlines(), 1):
+                    if rx.search(line):
+                        hits.append(f"{fp.relative_to(base).as_posix()}:{i}: {line.strip()[:200]}")
+                        if len(hits) >= 80:
+                            return "\n".join(hits) + "\n... (more matches not shown)"
+            except OSError:
+                continue
+    return "\n".join(hits) or "No matches."
+
+
+def tool_write(root, path, content, session="", **_):
+    p = inside(root, path)
+    existed = p.is_file()
+    backup = ""
+    if existed and session:
+        bdir = SESSIONS / f"{safe_id(session)}_backups"
+        b = bdir / Path(root).resolve().name / p.relative_to(Path(root).resolve())
+        if not b.exists():  # keep the ORIGINAL from before this session
+            b.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, b)
+        backup = str(b)
+    if p.is_dir():
+        raise ValueError(f"{path} is a folder, not a file.")
+    atomic_write(p, content if isinstance(content, str) else str(content))
+    return {"result": f"{'Updated' if existed else 'Created'} {path} ({len(content)} characters).",
+            "backup": backup, "created": not existed}
+
+
+# Anything that publishes or sends outside this computer never runs in Nap
+# Desk, even with auto-approve: it's held for Claude to review and run later.
+PUBLISH = re.compile(
+    r"\bgit\b[^;|&\n]*\bpush\b"
+    r"|\bgh\s+(pr|release|repo|issue|gist|workflow|api)\b"
+    r"|\b(npm|yarn|pnpm|cargo|dotnet\s+nuget)\s+(publish|push)\b"
+    r"|\btwine\s+upload\b|\bdocker\s+push\b"
+    r"|\b(vercel|netlify|firebase|wrangler|fly|heroku|surge)\b"
+    r"|\bSend-MailMessage\b|\bSmtpClient\b|\bscp\b|\brsync\b|\bsftp\b|\bftp\b|\bssh\b"
+    r"|\bStart-BitsTransfer\b|\baws\s+s3\s+(cp|sync|mv)\b|\bgsutil\s+(cp|rsync|mv)\b|\baz\s+storage\b"
+    r"|\b(Invoke-WebRequest|Invoke-RestMethod|iwr|irm|curl|curl\.exe|wget)\b[^\n]*-(Method|X)\s*\"?'?(POST|PUT|PATCH|DELETE)"
+    r"|\b(Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b[^\n]*-(Body|InFile|Form)\b"
+    r"|\b(curl|curl\.exe)\b[^\n]*\s(-d|--data\S*|-F|--form\S*|-T|--upload-file|--json)\b",
+    re.I)
+
+# These always need a click on Approve, even with auto-approve on, because a
+# file backup can't undo them (delete, move, kill, install, reset...). The
+# server enforces this too, so the page can't skip it by mistake.
+ALWAYS_ASK = re.compile(
+    r"\b(Remove-Item|rm|del|erase|rmdir|rd|ri|Clear-Content|Clear-RecycleBin|Move-Item|mv|move|"
+    r"Rename-Item|Format-Volume|Stop-Process|kill|taskkill|shutdown|Restart-Computer|"
+    r"Set-ExecutionPolicy|reg|Set-ItemProperty|New-ItemProperty|winget|choco|scoop|Install-Module|"
+    r"Install-Package|Uninstall-\w+|pip|pip3|npm|npx|pnpm|yarn|Invoke-Expression|iex|Start-Process|"
+    r"icacls|takeown|attrib|robocopy)\b"
+    r"|\bformat\s+[a-z]:"
+    r"|\bgit\s+(reset|clean|checkout|restore|rebase|stash|branch\s+-D|rm|switch|merge|pull)\b"
+    r"|\b(Out-File|Set-Content|Add-Content|Copy-Item|cp|copy)\b[^\n]*(\.\.[\\/]|[a-z]:[\\/])",
+    re.I)
+
+
+def policy(command: str) -> dict:
+    command = command or ""
+    return {"held": bool(PUBLISH.search(command)), "risky": bool(ALWAYS_ASK.search(command))}
+
+
+def shell_argv(command):
+    if os.name == "nt":
+        return ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
+    for sh in ("pwsh", "bash", "sh"):  # lets the tests run on Linux/Mac
+        if shutil.which(sh):
+            return [sh, "-NoProfile", "-NonInteractive", "-Command", command] if sh == "pwsh" else [sh, "-c", command]
+    raise RuntimeError("No shell found")
+
+
+def kill_tree(proc):
+    """Stop a command and everything it started (a dev server, a test runner...)."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                           capture_output=True, creationflags=NO_WINDOW, timeout=20)
+        else:
+            import signal
+            os.killpg(proc.pid, signal.SIGKILL)
+    except Exception as e:
+        log.warning("kill_tree failed: %s", e)
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+def tool_run(root, command, confirmed=False, **_):
+    base = inside(root, ".")
+    pol = policy(command)
+    if pol["held"]:
+        return {"result": "Held for Claude: commands that publish or send things (push, release, "
+                          "deploy, upload, email) never run in Nap Desk. It is saved for Claude to "
+                          "review and run later. Carry on with the rest of the task.",
+                "held": True}
+    if pol["risky"] and confirmed is not True:
+        return {"result": "Not run: this command deletes, moves, installs or resets things, so it "
+                          "needs the user's Approve click first.", "needs_ok": True}
+    proc = subprocess.Popen(shell_argv(command), cwd=base, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            encoding="utf-8", errors="replace",
+                            creationflags=NO_WINDOW | NEW_GROUP,
+                            start_new_session=(os.name != "nt"))
+    try:
+        stdout, stderr = proc.communicate(timeout=CMD_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        kill_tree(proc)
+        try:
+            proc.communicate(timeout=10)
+        except Exception:
+            pass
+        log.info("Command timed out and was stopped: %s", command[:200])
+        return (f"Stopped: the command ran longer than {CMD_TIMEOUT // 60} minutes, so it and "
+                "anything it started were closed. If it starts a server or watcher, don't run it here.")
+    out = (stdout or "") + (("\n[errors]\n" + stderr) if (stderr or "").strip() else "")
+    out = out.strip() or "(no output)"
+    if len(out) > 12_000:
+        out = out[:6000] + "\n... (cut) ...\n" + out[-6000:]
+    return f"exit code {proc.returncode}\n{out}"
+
+
+TOOLS = {"list_files": tool_list, "read_file": tool_read, "search": tool_search,
+         "write_file": tool_write, "run_command": tool_run}
+
+
+# ---------- session files ----------
+def render_markdown(s: dict) -> str:
+    lines = ["---", f"status: {s.get('status', 'needs-claude-check')}",
+             f"title: {s.get('title', '')}", f"started: {s.get('created', '')}",
+             f"updated: {datetime.now().isoformat(timespec='seconds')}",
+             f"project: {s.get('workspace') or '(none)'}", "app: Nap Desk", "---", "",
+             f"# Nap Desk session: {s.get('title', '')}", ""]
+    held = [e for e in s.get("log", []) if e.get("kind") == "tool" and e.get("status") == "held for Claude"]
+    if held:
+        lines += ["## Held for Claude (NOT run: publishes or sends)", ""]
+        for e in held:
+            lines.append(f"- `{e.get('args', {}).get('command', '')}`")
+        lines.append("")
+    changed = s.get("changed", {})
+    if changed:
+        lines += ["## Files changed (originals backed up)", ""]
+        for path, info in changed.items():
+            tag = "new file" if info.get("created") else f"backup: {info.get('backup')}"
+            lines.append(f"- `{path}` ({tag})")
+        lines.append("")
+    lines += ["## Transcript", ""]
+    for e in s.get("log", []):
+        t = e.get("t", "")
+        kind = e.get("kind")
+        who = e.get("model", "")
+        if kind == "user":
+            lines += [f"### You ({e.get('mode')}, {t})", "", e.get("text", ""), ""]
+        elif kind == "assistant":
+            lines += [f"### {who} ({e.get('mode')}, {t})", "", e.get("text", ""), ""]
+        elif kind == "tool":
+            status = e.get("status", "")
+            lines += [f"#### Tool `{e.get('name')}` [{status}] ({who}, {t})", "",
+                      "```json", json.dumps(e.get("args", {}), indent=1)[:4000], "```", ""]
+            if e.get("result"):
+                lines += ["Result:", "```", str(e["result"])[:4000], "```", ""]
+        elif kind == "note":
+            lines += [f"> **Note for Claude ({t}):** {e.get('text', '')}", ""]
+    return "\n".join(lines)
+
+
+_save_lock = threading.Lock()
+
+
+def save_session(s: dict):
+    sid = safe_id(s.get("id"))
+    if not sid:
+        raise ValueError("missing session id")
+    with _save_lock:
+        atomic_write(SESSIONS / f"{sid}.json", json.dumps(s, indent=1))
+        atomic_write(SESSIONS / f"{sid}.md", render_markdown(s), encoding="utf-8-sig")
+
+
+def load_session(sid: str) -> dict:
+    f = SESSIONS / f"{safe_id(sid)}.json"
+    if not f.is_file():
+        raise FileNotFoundError("That session isn't saved yet.")
+    return json.loads(f.read_text("utf-8"))
+
+
+def undo_session(sid: str) -> dict:
+    """Put back every file the agent changed with write_file in this session.
+    Nothing is deleted: the current versions (and files the agent created) are
+    moved to ClaudeQueue\\sessions\\<id>_undone\\<time>, so the undo can itself be undone."""
+    sid = safe_id(sid)
+    with _save_lock:
+        s = load_session(sid)
+    root = s.get("agentRoot") or s.get("workspace") or ""
+    changed = s.get("changed") or {}
+    if not changed:
+        return {"result": "Nothing to undo: the agent hasn't changed any files in this session.",
+                "session": s}
+    stash = SESSIONS / f"{sid}_undone" / datetime.now().strftime("%Y%m%d_%H%M%S")
+    backups_root = (SESSIONS / f"{sid}_backups").resolve()
+    done, problems = [], []
+    for rel, info in changed.items():
+        try:
+            target = inside(root, rel)
+            if target.is_file():
+                keep = stash / Path(rel)
+                keep.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(target, keep)
+            if info.get("created"):
+                if target.is_file():
+                    target.unlink()
+                done.append(f"Removed new file {rel} (a copy is in {stash})")
+                continue
+            b = Path(info.get("backup") or "").resolve()
+            if not info.get("backup") or backups_root not in b.parents or not b.is_file():
+                problems.append(f"{rel}: no backup found, left as it is")
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(b, target)
+            done.append(f"Restored {rel}")
+        except Exception as e:
+            problems.append(f"{rel}: {e}")
+    stamp = datetime.now().strftime("%m/%d/%Y, %I:%M:%S %p")
+    summary = "; ".join(done + problems)
+    s.setdefault("log", []).append({"kind": "note", "mode": "agent", "t": stamp,
+                                    "text": f"Undo of this session's file changes: {summary}"})
+    s["changed"] = {k: v for k, v in changed.items() if any(p.startswith(k + ":") for p in problems)}
+    s["status"] = "needs-claude-check"
+    save_session(s)
+    log.info("Undo for session %s: %s", sid, summary)
+    lines = done + problems
+    return {"result": "\n".join(lines) + (f"\nPrevious versions were kept in {stash}" if done else ""),
+            "session": s}
+
+
+def list_sessions():
+    out = []
+    if SESSIONS.is_dir():
+        for f in sorted(SESSIONS.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:60]:
+            try:
+                s = json.loads(f.read_text("utf-8"))
+                out.append({"id": s.get("id"), "title": s.get("title"), "status": s.get("status"),
+                            "updated": datetime.fromtimestamp(f.stat().st_mtime).strftime("%b %d %I:%M %p")})
+            except Exception:
+                continue
+    return out
+
+
+def pick_folder():
+    code = ("import tkinter as t,tkinter.filedialog as f;r=t.Tk();r.withdraw();"
+            "r.attributes('-topmost',1);print(f.askdirectory(title='Pick a project folder') or '')")
+    exe = sys.executable.replace("pythonw.exe", "python.exe")
+    try:
+        r = subprocess.run([exe, "-c", code], capture_output=True, text=True,
+                           creationflags=NO_WINDOW, timeout=600)
+        return r.stdout.strip()
+    except Exception as e:
+        log.warning("Folder picker failed: %s", e)
+        return ""
+
+
+# ---------- web server ----------
+class Handler(BaseHTTPRequestHandler):
+    sent = False  # True once a reply has started, so errors can't send a second one
+
+    def log_message(self, *a):
+        pass
+
+    def _host_ok(self):
+        host = (self.headers.get("Host") or "").split(":")[0]
+        return host in ("127.0.0.1", "localhost")
+
+    def _json(self, obj, code=200):
+        body = json.dumps(obj).encode()
+        self.sent = True
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if not self._host_ok():
+            return self._json({"error": "bad host"}, 403)
+        if self.path in ("/", "/index.html"):
+            html = (HERE / "index.html").read_text("utf-8").replace("__TOKEN__", TOKEN)
+            body = html.encode()
+            self.sent = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/ping":
+            self._json({"app": "napdesk", "version": VERSION})
+        else:
+            self._json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        if not self._host_ok() or self.headers.get("X-Token") != TOKEN:
+            return self._json({"error": "not allowed"}, 403)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._json({"error": "bad length"}, 400)
+        if n < 0 or n > MAX_BODY:
+            self.close_connection = True
+            return self._json({"error": "That request is too big for Nap Desk."}, 413)
+        try:
+            data = json.loads(self.rfile.read(n) or b"{}")
+            if not isinstance(data, dict):
+                raise ValueError
+        except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
+            return self._json({"error": "bad json"}, 400)
+        try:
+            if self.path.startswith("/ollama/"):
+                return self._proxy(self.path[len("/ollama/"):], data)
+            if self.path.startswith("/tool/"):
+                name = self.path[len("/tool/"):]
+                if name not in TOOLS:
+                    return self._json({"error": "unknown tool"}, 404)
+                res = TOOLS[name](**data)
+                return self._json(res if isinstance(res, dict) else {"result": res})
+            if self.path == "/policy":
+                return self._json(policy(data.get("command", "")))
+            if self.path == "/session/save":
+                save_session(data)
+                return self._json({"ok": True})
+            if self.path == "/session/list":
+                return self._json({"sessions": list_sessions()})
+            if self.path == "/session/load":
+                try:
+                    return self._json(load_session(data.get("id")))
+                except FileNotFoundError as e:
+                    return self._json({"error": str(e)}, 404)
+            if self.path == "/session/undo":
+                return self._json(undo_session(data.get("id")))
+            if self.path == "/pickfolder":
+                return self._json({"folder": pick_folder()})
+            if self.path == "/models":
+                ok = ensure_ollama()
+                if not ok:
+                    return self._json({"error": "Ollama is not running and could not be started."}, 503)
+                with urllib.request.urlopen(OLLAMA + "/api/tags", timeout=10) as r:
+                    return self._json(json.loads(r.read()))
+            return self._json({"error": "not found"}, 404)
+        except TypeError as e:  # a tool called with missing or unknown arguments
+            log.warning("Bad tool arguments on %s: %s", self.path, e)
+            return self._safe_error(f"Wrong arguments: {e}", 400)
+        except Exception as e:  # report to the page instead of crashing
+            log.exception("Error on %s", self.path)
+            return self._safe_error(str(e), 500)
+
+    def _safe_error(self, msg, code):
+        if not self.sent:
+            try:
+                return self._json({"error": msg}, code)
+            except OSError:
+                return None
+        try:  # the reply already started (streaming): end it with an error line
+            self.wfile.write((json.dumps({"error": msg, "done": True}) + "\n").encode())
+            self.wfile.flush()
+        except OSError:
+            pass
+        self.close_connection = True
+
+    def _open_ollama(self, path, data):
+        body = json.dumps(data).encode()
+        for attempt in (1, 2):
+            req = urllib.request.Request(f"{OLLAMA}/api/{path}", data=body,
+                                         headers={"Content-Type": "application/json"})
+            try:
+                return urllib.request.urlopen(req, timeout=1800)
+            except urllib.error.HTTPError:
+                raise
+            except urllib.error.URLError:
+                # Ollama stopped (sleep, crash, update)? Start it again and retry once.
+                if attempt == 2 or not ensure_ollama():
+                    raise RuntimeError("Can't reach Ollama. Is it installed and running?")
+
+    def _proxy(self, path, data):
+        if path not in ("chat", "generate"):
+            return self._json({"error": "not allowed"}, 403)
+        try:
+            resp = self._open_ollama(path, data)
+        except urllib.error.HTTPError as e:
+            return self._json({"error": e.read().decode("utf-8", "replace") or str(e)}, e.code)
+        streaming = data.get("stream", True) is not False
+        self.sent = True
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson" if streaming else "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.close_connection = True
+        try:
+            while True:
+                chunk = resp.readline()
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass  # user pressed Stop
+        except Exception as e:  # Ollama died or timed out mid-answer
+            log.warning("Stream from Ollama broke: %s", e)
+            self._safe_error(f"The model stopped answering: {e}", 502)
+        finally:
+            resp.close()
+
+
+def running_at(url) -> bool:
+    try:
+        with urllib.request.urlopen(url + "ping", timeout=2) as r:
+            return b"napdesk" in r.read()
+    except Exception:
+        return False
+
+
+class NapServer(ThreadingHTTPServer):
+    # On Windows, SO_REUSEADDR (Python's default for HTTP servers) lets a second program
+    # take a port that is already in use, so a busy port would never be noticed.
+    allow_reuse_address = os.name != "nt"
+
+
+def start_server():
+    """Use the usual port, or the next free one if another program has it."""
+    last = None
+    for port in range(PORT, PORT + 11):
+        try:
+            return NapServer(("127.0.0.1", port), Handler), port
+        except OSError as e:
+            last = e
+            log.warning("Port %s is busy (%s), trying the next one", port, e)
+    raise RuntimeError(f"Ports {PORT}-{PORT + 10} are all busy: {last}")
+
+
+def tell_user(msg):
+    """Show a message box on Windows (pythonw has no window), else print it."""
+    print(msg)
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, msg, "Nap Desk", 0x10)
+        except Exception:
+            pass
+
+
+def main():
+    setup_logging()
+    url_file = QUEUE / "napdesk.url"
+    candidates = [f"http://127.0.0.1:{PORT}/"]
+    try:
+        candidates.insert(0, url_file.read_text("utf-8").strip())
+    except OSError:
+        pass
+    for url in candidates:  # already running? just open it
+        if url and running_at(url):
+            if "--no-browser" not in sys.argv:
+                webbrowser.open(url)
+            return
+    try:
+        SESSIONS.mkdir(parents=True, exist_ok=True)
+        server, port = start_server()
+    except Exception as e:
+        log.exception("Nap Desk could not start")
+        tell_user(f"Nap Desk could not start: {e}\n\nDetails are in {QUEUE / 'napdesk.log'}")
+        sys.exit(1)
+    url = f"http://127.0.0.1:{port}/"
+    try:
+        atomic_write(url_file, url)
+    except OSError:
+        pass
+    threading.Thread(target=ensure_ollama, daemon=True).start()
+    if "--no-browser" not in sys.argv:
+        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+    log.info("Nap Desk %s started at %s", VERSION, url)
+    print(f"Nap Desk is running at {url}  (close this window to stop it)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        log.exception("Nap Desk stopped with an error")
+        raise
+    finally:
+        log.info("Nap Desk stopped")
+
+
+if __name__ == "__main__":
+    main()

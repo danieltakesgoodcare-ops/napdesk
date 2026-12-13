@@ -1,0 +1,328 @@
+"""Tests for Nap Desk. Run from the NapDesk folder:  python -m unittest discover tests
+They use a fake Ollama and a temporary ClaudeQueue, so nothing real is touched."""
+import json
+import os
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent.parent
+TMP = Path(tempfile.mkdtemp(prefix="napdesk_test_"))
+os.environ["NAPDESK_HOME"] = str(TMP / "ClaudeQueue")
+sys.path.insert(0, str(HERE))
+import napdesk  # noqa: E402
+
+napdesk.setup_logging()
+
+
+class FakeOllama(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        body = json.dumps({"models": [{"name": "qwen3:8b"}, {"name": "qwen3:4b"}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if data.get("model") == "missing":
+            body = b'{"error":"model not found"}'
+            self.send_response(404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(200)
+        self.end_headers()
+        if data.get("stream") is False:
+            self.wfile.write(json.dumps({"message": {"role": "assistant", "content": "hello"}, "done": True}).encode())
+            return
+        for w in ["Hel", "lo ", "there"]:
+            self.wfile.write((json.dumps({"message": {"content": w}, "done": False}) + "\n").encode())
+            self.wfile.flush()
+        self.wfile.write(b'{"done":true}\n')
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+class NapDeskTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeOllama)
+        threading.Thread(target=cls.fake.serve_forever, daemon=True).start()
+        napdesk.OLLAMA = f"http://127.0.0.1:{cls.fake.server_address[1]}"
+        cls.srv, cls.port = napdesk.start_server()
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.url = f"http://127.0.0.1:{cls.port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.fake.shutdown()
+        shutil.rmtree(TMP, ignore_errors=True)
+
+    def setUp(self):
+        self.proj = Path(tempfile.mkdtemp(dir=TMP, prefix="proj_"))
+        (self.proj / "grades.py").write_text("print('old')\n", encoding="utf-8")
+
+    # ---- helpers ----
+    def post(self, path, body, token=True, host=None, raw=None):
+        data = raw if raw is not None else json.dumps(body).encode()
+        req = urllib.request.Request(self.url + path, data=data, method="POST",
+                                     headers={"Content-Type": "application/json"})
+        if token:
+            req.add_header("X-Token", napdesk.TOKEN)
+        if host:
+            req.add_header("Host", host)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def tool(self, name, **args):
+        code, body = self.post("/tool/" + name, {"root": str(self.proj), "session": "s1", **args})
+        return code, json.loads(body)
+
+    # ---- page and access ----
+    def test_page_has_token_and_host_check(self):
+        with urllib.request.urlopen(self.url + "/") as r:
+            html = r.read().decode()
+        self.assertIn(napdesk.TOKEN, html)
+        self.assertNotIn("__TOKEN__", html)
+        code, _ = self.post("/models", {}, host="evil.example")
+        self.assertEqual(code, 403)
+
+    def test_post_needs_token(self):
+        code, _ = self.post("/models", {}, token=False)
+        self.assertEqual(code, 403)
+
+    def test_bad_json_and_big_body(self):
+        code, _ = self.post("/session/list", None, raw=b"{not json")
+        self.assertEqual(code, 400)
+        req = urllib.request.Request(self.url + "/session/save", data=b"{}", method="POST",
+                                     headers={"X-Token": napdesk.TOKEN,
+                                              "Content-Length": str(napdesk.MAX_BODY + 1)})
+        try:
+            urllib.request.urlopen(req, timeout=10)
+            self.fail("expected 413")
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 413)
+        except (ConnectionError, urllib.error.URLError):
+            pass  # server refused and closed: also fine
+
+    # ---- models and chat ----
+    def test_models(self):
+        code, body = self.post("/models", {})
+        self.assertEqual(code, 200)
+        self.assertEqual([m["name"] for m in json.loads(body)["models"]], ["qwen3:8b", "qwen3:4b"])
+
+    def test_chat_stream_and_once(self):
+        code, body = self.post("/ollama/chat", {"model": "qwen3:8b", "messages": [], "stream": True})
+        self.assertEqual(code, 200)
+        text = "".join(json.loads(l).get("message", {}).get("content", "") for l in body.splitlines() if l.strip())
+        self.assertEqual(text, "Hello there")
+        code, body = self.post("/ollama/chat", {"model": "qwen3:8b", "messages": [], "stream": False})
+        self.assertEqual(json.loads(body)["message"]["content"], "hello")
+
+    def test_ollama_error_passed_on(self):
+        code, body = self.post("/ollama/chat", {"model": "missing", "messages": []})
+        self.assertEqual(code, 404)
+        self.assertIn("model not found", json.loads(body)["error"])
+
+    def test_only_chat_and_generate_proxied(self):
+        code, _ = self.post("/ollama/delete", {"model": "qwen3:8b"})
+        self.assertEqual(code, 403)
+
+    def test_ollama_down_gives_clear_error(self):
+        saved = napdesk.OLLAMA, napdesk.ensure_ollama
+        napdesk.OLLAMA = f"http://127.0.0.1:{free_port()}"
+        napdesk.ensure_ollama = lambda: False
+        try:
+            code, body = self.post("/ollama/chat", {"model": "x", "messages": []})
+        finally:
+            napdesk.OLLAMA, napdesk.ensure_ollama = saved
+        self.assertEqual(code, 500)
+        self.assertIn("Can't reach Ollama", json.loads(body)["error"])
+
+    # ---- file tools ----
+    def test_write_backs_up_original_once_and_leaves_no_temp(self):
+        code, r = self.tool("write_file", path="grades.py", content="print('new')\n")
+        self.assertEqual(code, 200)
+        self.assertFalse(r["created"])
+        self.assertEqual(Path(r["backup"]).read_text(), "print('old')\n")
+        self.tool("write_file", path="grades.py", content="print('newer')\n")
+        self.assertEqual(Path(r["backup"]).read_text(), "print('old')\n")  # still the original
+        self.assertEqual((self.proj / "grades.py").read_text(), "print('newer')\n")
+        self.assertEqual([p.name for p in self.proj.iterdir() if p.name.endswith(".tmp")], [])
+
+    def test_paths_outside_project_refused(self):
+        bads = ["../outside.txt", "/etc/passwd"]
+        if os.name == "nt":
+            bads += ["..\\..\\x.txt", "C:\\Windows\\x.txt"]
+        for bad in bads:
+            code, r = self.tool("write_file", path=bad, content="x")
+            self.assertEqual(code, 500, bad)
+            self.assertIn("outside the project", r["error"])
+        code, r = self.tool("read_file", path="../../secret")
+        self.assertIn("outside the project", r["error"])
+
+    def test_read_list_search(self):
+        (self.proj / "sub").mkdir()
+        (self.proj / "sub" / "a.txt").write_text("needle here\n")
+        (self.proj / "bin.dat").write_bytes(b"\0\0needle")
+        self.assertIn("print('old')", self.tool("read_file", path="grades.py")[1]["result"])
+        self.assertIn("sub/a.txt", self.tool("list_files")[1]["result"])
+        res = self.tool("search", pattern="needle")[1]["result"]
+        self.assertIn("sub/a.txt:1", res)
+        self.assertNotIn("bin.dat", res)  # binary skipped
+
+    def test_missing_arguments_is_a_clear_400(self):
+        code, r = self.tool("write_file", path="x.txt")
+        self.assertEqual(code, 400)
+        self.assertIn("Wrong arguments", r["error"])
+
+    # ---- commands ----
+    def test_publish_commands_held_even_if_confirmed(self):
+        held = ["git push origin main", "git -C repo push", "gh release create v1", "npm publish",
+                "curl -X POST https://x.test", "curl -d 'a=1' https://x.test", "curl --data-binary @f https://x",
+                "curl -F file=@a.zip https://x", "curl -T a.zip ftp://x", "Invoke-RestMethod -Uri x -Method Post",
+                "iwr https://x -Body $b", "Invoke-WebRequest https://x -InFile a.zip", "scp a b:c",
+                "ssh user@host 'ls'", "python -m twine upload dist/*", "aws s3 cp a s3://b",
+                "vercel --prod", "Send-MailMessage -To a", "docker push me/img"]
+        for c in held:
+            code, r = self.tool("run_command", command=c, confirmed=True)
+            self.assertTrue(r.get("held"), c)
+
+    def test_risky_commands_need_confirmation(self):
+        (self.proj / "junk.txt").write_text("x")
+        cmd = "rm junk.txt" if os.name != "nt" else "Remove-Item junk.txt"
+        code, r = self.tool("run_command", command=cmd)
+        self.assertTrue(r.get("needs_ok"))
+        self.assertTrue((self.proj / "junk.txt").exists())
+        code, r = self.tool("run_command", command=cmd, confirmed=True)
+        self.assertIn("exit code 0", r["result"])
+        self.assertFalse((self.proj / "junk.txt").exists())
+        for c in ["pip install x", "npm install", "git reset --hard", "git clean -fd", "iex (irm x)",
+                  "Move-Item a b", "Set-Content ..\\x.txt hi", "Copy-Item a C:\\Windows\\x"]:
+            self.assertTrue(napdesk.policy(c)["risky"], c)
+
+    def test_everyday_commands_are_not_flagged(self):
+        for c in ["python grades.py", "git status", "git diff", "git log -5", "python -m pytest",
+                  "Get-ChildItem", "type README.md", "echo hello", "curl https://example.com"]:
+            self.assertEqual(napdesk.policy(c), {"held": False, "risky": False}, c)
+
+    def test_runaway_command_is_stopped_with_its_children(self):
+        if os.name == "nt":
+            self.skipTest("Linux check of the same logic")
+        saved = napdesk.CMD_TIMEOUT
+        napdesk.CMD_TIMEOUT = 2
+        try:
+            t = time.time()
+            code, r = self.tool("run_command", command="(sleep 4; echo late > late.txt) & sleep 30")
+            self.assertLess(time.time() - t, 15)
+            self.assertIn("Stopped", r["result"])
+            time.sleep(4)
+            self.assertFalse((self.proj / "late.txt").exists(), "child process kept running")
+        finally:
+            napdesk.CMD_TIMEOUT = saved
+
+    # ---- sessions ----
+    def session(self, sid="s1", changed=None):
+        return {"id": sid, "title": "t", "status": "needs-claude-check", "workspace": str(self.proj),
+                "agentRoot": str(self.proj), "log": [{"kind": "user", "mode": "agent", "text": "hi"}],
+                "changed": changed or {}, "chat": [], "agent": []}
+
+    def test_parallel_saves_never_corrupt(self):
+        errors = []
+
+        def go(i):
+            s = self.session("par")
+            s["log"] = [{"kind": "user", "mode": "chat", "text": "x" * (i * 5000)}]
+            code, _ = self.post("/session/save", s)
+            if code != 200:
+                errors.append(code)
+        ths = [threading.Thread(target=go, args=(i,)) for i in range(20)]
+        [t.start() for t in ths]
+        [t.join() for t in ths]
+        self.assertEqual(errors, [])
+        json.loads((napdesk.SESSIONS / "par.json").read_text("utf-8"))
+        md = (napdesk.SESSIONS / "par.md").read_text("utf-8-sig")
+        self.assertTrue(md.startswith("---"))
+        code, body = self.post("/session/list", {})
+        self.assertIn("par", [s["id"] for s in json.loads(body)["sessions"]])
+
+    def test_load_missing_session_is_404(self):
+        code, _ = self.post("/session/load", {"id": "nope"})
+        self.assertEqual(code, 404)
+
+    def test_undo_restores_edits_and_moves_new_files(self):
+        sid = "undo1"
+        _, r1 = self.tool("write_file", path="grades.py", content="broken\n", session=sid)
+        _, r2 = self.tool("write_file", path="new/helper.py", content="x=1\n", session=sid)
+        changed = {"grades.py": {"backup": r1["backup"], "created": False},
+                   "new/helper.py": {"backup": r2["backup"], "created": True}}
+        self.post("/session/save", self.session(sid, changed))
+        code, body = self.post("/session/undo", {"id": sid})
+        r = json.loads(body)
+        self.assertEqual(code, 200, r)
+        self.assertEqual((self.proj / "grades.py").read_text(), "print('old')\n")
+        self.assertFalse((self.proj / "new" / "helper.py").exists())
+        stash = list((napdesk.SESSIONS / f"{sid}_undone").glob("*"))[0]
+        self.assertEqual((stash / "grades.py").read_text(), "broken\n")      # kept, not lost
+        self.assertEqual((stash / "new" / "helper.py").read_text(), "x=1\n")
+        self.assertEqual(r["session"]["changed"], {})
+        self.assertIn("Undo of this session", r["session"]["log"][-1]["text"])
+        code, body = self.post("/session/undo", {"id": sid})
+        self.assertIn("Nothing to undo", json.loads(body)["result"])
+
+    def test_undo_refuses_backup_outside_session_folder(self):
+        sid = "undo2"
+        (self.proj / "grades.py").write_text("agent version\n")
+        evil = TMP / "evil.txt"
+        evil.write_text("not a backup")
+        self.post("/session/save", self.session(sid, {"grades.py": {"backup": str(evil), "created": False}}))
+        _, body = self.post("/session/undo", {"id": sid})
+        self.assertIn("no backup found", json.loads(body)["result"])
+        self.assertEqual((self.proj / "grades.py").read_text(), "agent version\n")
+
+    # ---- start-up ----
+    def test_busy_port_falls_back_to_next(self):
+        saved = napdesk.PORT
+        blocker = socket.socket()
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen()
+        napdesk.PORT = blocker.getsockname()[1]
+        try:
+            srv, port = napdesk.start_server()
+            srv.server_close()
+            self.assertNotEqual(port, napdesk.PORT)
+        finally:
+            napdesk.PORT = saved
+            blocker.close()
+
+    def test_errors_are_logged(self):
+        self.tool("write_file", path="../x", content="x")
+        log = (napdesk.QUEUE / "napdesk.log").read_text("utf-8")
+        self.assertIn("outside the project", log)
+
+
+if __name__ == "__main__":
+    unittest.main()
