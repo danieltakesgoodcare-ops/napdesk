@@ -73,4 +73,4 @@ Local 7–8B models make mistakes, especially in the code agent. Keep auto-appro
 
 ## License
 
-MIT. Made by Daniel Johnson, also the author of [DAJ](https://github.com/danieltakesgoodcare-ops/daj).
+MIT. Made by Daniel Johnson.
