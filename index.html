@@ -68,6 +68,10 @@
   .msg .body { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; overflow-wrap: anywhere; white-space: pre-wrap; }
   .msg.user .body { background: #1e2533; border-color: #2c3a55; }
   .msg.note .body { background: #2a2416; border-color: #574a22; }
+  .msg.claude .body { background: #241d33; border-color: #4b3a75; }
+  .msg.claude .who { color: #b9a3ff; }
+  .claude-box { margin: 0 12px 10px; padding: 8px 10px; border: 1px solid #4b3a75; border-radius: 8px; background: #1d1829; font-size: 12.5px; color: var(--dim); }
+  .claude-box b { color: #b9a3ff; font-weight: 600; }
   .body pre { background: #0f1114; border: 1px solid var(--line); border-radius: 8px; padding: 10px; overflow: auto; font: 13px/1.45 var(--mono); }
   .body code { font-family: var(--mono); font-size: 13px; background: #0f1114; padding: 1px 4px; border-radius: 4px; }
   .body pre code { background: none; padding: 0; }
@@ -95,6 +99,7 @@
 <aside>
   <div class="brand"><h1>Nap Desk</h1><p>Local models while Claude naps. Everything here is saved for Claude to review.</p></div>
   <div class="side-actions"><button class="primary" id="newSess">+ New session</button></div>
+  <div class="claude-box" id="claudeBox"><b>Claude</b> · checking…</div>
   <div class="sessions" id="sessList"></div>
   <div class="undo-box" id="undoBox" hidden>
     <button class="danger" id="undoBtn">Undo this session's file changes</button>
@@ -103,7 +108,8 @@
   <div class="note-box">
     <label for="noteText">Note for Claude</label>
     <textarea id="noteText" placeholder="e.g. Check the agent's change to grades.py, I'm not sure it's right"></textarea>
-    <button id="addNote">Add note</button>
+    <button id="addNote">Send to Claude</button>
+    <div class="hint">Claude checks Nap Desk every 2 hours and answers right here in this session.</div>
   </div>
 </aside>
 
@@ -273,6 +279,7 @@ function renderSession() {
   let grid = null;
   for (const e of session.log) {
     if (e.kind === "note") { addMsg(tab, "note", "Note for Claude · " + e.t, e.text); continue; }
+    if (e.kind === "claude") { addMsg(pane(e.mode || "chat") ? (e.mode || "chat") : "chat", "claude", "Claude replied · " + e.t, e.text); continue; }
     if (e.mode === "askall") {
       if (e.kind === "user") { addMsg("askall", "user", "You · " + e.t, e.text); grid = document.createElement("div"); grid.className = "grid"; pane("askall").appendChild(grid); }
       else addMsg("askall", "", e.model, e.text, grid);
@@ -336,11 +343,22 @@ async function renderSessList() {
     for (const s of list) {
       const d = document.createElement("div");
       d.className = "sess" + (s.id === session.id ? " active" : "");
-      d.innerHTML = `<div class="t">${esc(s.title)}</div><div class="m"><span class="dot ${s.status === "checked" ? "checked" : ""}"></span>${s.status === "checked" ? "Claude checked" : s.status ? "waiting for Claude" : ""} · ${esc(s.updated)}</div>`;
+      const state = s.done ? "done" : s.replied && s.status === "checked" ? "Claude replied" : s.status === "checked" ? "Claude checked" : s.status ? "waiting for Claude" : "";
+      d.innerHTML = `<div class="t">${esc(s.title)}</div><div class="m"><span class="dot ${s.status === "checked" ? "checked" : ""}"></span>${state} · ${esc(s.updated)}</div>`;
       d.onclick = async () => { if (busy || s.id === session.id) return; session = await api("/session/load", { id: s.id }); session.chat ||= []; session.agent ||= []; session.changed ||= {}; renderSession(); };
       box.appendChild(d);
     }
   } catch (e) { /* list is optional */ }
+  renderClaudeBox();
+}
+async function renderClaudeBox() {
+  try {
+    const c = await api("/claude/status");
+    const last = c.lastCheckText ? `last checked ${esc(c.lastCheckText)}` : "hasn't checked yet";
+    const wait = c.waiting ? `${c.waiting} waiting for Claude` : "nothing waiting";
+    const jobs = c.jobsQueued ? ` · ${c.jobsQueued} job${c.jobsQueued > 1 ? "s" : ""} from Claude for local models` : "";
+    $("#claudeBox").innerHTML = `<b>Claude</b> · ${last} · ${wait}${jobs}` + (c.summary ? `<br>${esc(c.summary)}` : "");
+  } catch (e) { $("#claudeBox").innerHTML = "<b>Claude</b> · status unavailable"; }
 }
 
 // ---------------- chat ----------------
@@ -548,6 +566,17 @@ $("#addNote").onclick = () => {
 
 newSession();
 loadModels();
+// Every minute: refresh Claude's status, and pull in a reply Claude added to the open session.
+setInterval(async () => {
+  renderClaudeBox();
+  if (busy || !session?.log?.length) return;
+  try {
+    const s = await api("/session/load", { id: session.id });
+    if ((s.log || []).length > session.log.length && s.log.slice(session.log.length).every((e) => e.kind === "claude")) {
+      session.log = s.log; session.status = s.status; renderSession(); setStatus("Claude replied in this session");
+    }
+  } catch (e) { /* not saved yet */ }
+}, 60000);
 </script>
 </body>
 </html>

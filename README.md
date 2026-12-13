@@ -32,6 +32,13 @@ Nap Desk is a small app that runs on your own computer. When Claude (or any clou
 - `index.html` is the whole interface.
 - The **queue** (`queue/`) is a second, hands-off path. Drop a prompt in `ClaudeQueue\inbox\` (or run `add.ps1 "your prompt"`), and `worker.ps1`, run every 15 minutes by Windows Task Scheduler, writes a local-model draft into `drafts\` for checking later.
 
+### Talking back and forth with your cloud assistant (1.2)
+
+- Press **Send to Claude** to leave a note. Your cloud assistant (Claude Code, for example on a schedule) runs
+  `python napdesk.py reply <session id> <reply.txt> [--done]` and its answer appears in purple inside that session, even while the page is open.
+  `--done` moves the finished session to `ClaudeQueue\completed\sessions` (it reopens if you write in it again).
+- After each check it runs `python napdesk.py checked "<summary>"`, and the box at the top left shows when it last checked, what's waiting, and how many jobs it left in the queue for the local models.
+
 Nothing is sent anywhere except to Ollama on your own computer.
 
 ## Install (Windows)

@@ -23,11 +23,13 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.1"
+VERSION = "1.2"
 PORT = int(os.environ.get("NAPDESK_PORT", "8765"))
 HERE = Path(__file__).resolve().parent
 QUEUE = Path(os.environ.get("NAPDESK_HOME") or (Path.home() / "ClaudeQueue"))
 SESSIONS = QUEUE / "sessions"
+COMPLETED = QUEUE / "completed" / "sessions"   # sessions Claude has finished with
+CLAUDE_STATUS = QUEUE / "claude-status.json"   # Claude writes this after each check
 OLLAMA = "http://127.0.0.1:11434"
 TOKEN = secrets.token_hex(16)
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".idea", ".vs"}
@@ -336,10 +338,23 @@ def render_markdown(s: dict) -> str:
                 lines += ["Result:", "```", str(e["result"])[:4000], "```", ""]
         elif kind == "note":
             lines += [f"> **Note for Claude ({t}):** {e.get('text', '')}", ""]
+        elif kind == "claude":
+            lines += [f"### Claude replied ({t})", "", e.get("text", ""), ""]
     return "\n".join(lines)
 
 
 _save_lock = threading.Lock()
+
+
+def _reopen(sid: str):
+    """A finished session the user writes in again goes back to the open folder."""
+    for name in (f"{sid}.json", f"{sid}.md", f"{sid}_backups"):
+        old, new = COMPLETED / name, SESSIONS / name
+        if old.exists() and not new.exists():
+            SESSIONS.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(old), str(new))
+        elif old.is_file():
+            old.unlink()
 
 
 def save_session(s: dict):
@@ -347,15 +362,72 @@ def save_session(s: dict):
     if not sid:
         raise ValueError("missing session id")
     with _save_lock:
+        _reopen(sid)
+        # Keep any reply Claude added while this page had the session open.
+        try:
+            old = json.loads((SESSIONS / f"{sid}.json").read_text("utf-8-sig"))
+            have = {(e.get("t"), e.get("text")) for e in s.get("log", [])}
+            missing = [e for e in old.get("log", []) if e.get("kind") == "claude"
+                       and (e.get("t"), e.get("text")) not in have]
+            if missing:
+                s["log"] = s.get("log", []) + missing
+        except (OSError, ValueError):
+            pass
         atomic_write(SESSIONS / f"{sid}.json", json.dumps(s, indent=1))
         atomic_write(SESSIONS / f"{sid}.md", render_markdown(s), encoding="utf-8-sig")
 
 
+def session_file(sid: str) -> Path:
+    sid = safe_id(sid)
+    for d in (SESSIONS, COMPLETED):
+        if (d / f"{sid}.json").is_file():
+            return d / f"{sid}.json"
+    raise FileNotFoundError("That session isn't saved yet.")
+
+
 def load_session(sid: str) -> dict:
-    f = SESSIONS / f"{safe_id(sid)}.json"
-    if not f.is_file():
-        raise FileNotFoundError("That session isn't saved yet.")
-    return json.loads(f.read_text("utf-8"))
+    return json.loads(session_file(sid).read_text("utf-8-sig"))
+
+
+def claude_reply(sid: str, text: str, finished: bool = False) -> dict:
+    """Used by Claude (python napdesk.py reply ...): add Claude's answer to a session,
+    mark it checked, and optionally move it to completed\\sessions."""
+    sid = safe_id(sid)
+    with _save_lock:
+        f = session_file(sid)
+        s = json.loads(f.read_text("utf-8-sig"))
+        stamp = datetime.now().strftime("%m/%d/%Y, %I:%M:%S %p")
+        s.setdefault("log", []).append({"kind": "claude", "mode": "chat", "t": stamp, "text": text})
+        s["status"] = "checked"
+        atomic_write(f, json.dumps(s, indent=1))
+        atomic_write(f.with_suffix(".md"), render_markdown(s), encoding="utf-8-sig")
+        if finished and f.parent == SESSIONS:
+            COMPLETED.mkdir(parents=True, exist_ok=True)
+            for name in (f"{sid}.json", f"{sid}.md", f"{sid}_backups"):
+                if (SESSIONS / name).exists():
+                    shutil.move(str(SESSIONS / name), str(COMPLETED / name))
+    return s
+
+
+def claude_status() -> dict:
+    """What Nap Desk shows about Claude: last check, what's waiting, jobs for local models."""
+    info = {}
+    try:
+        info = json.loads(CLAUDE_STATUS.read_text("utf-8-sig"))
+    except (OSError, ValueError):
+        pass
+    waiting = 0
+    if SESSIONS.is_dir():
+        for f in SESSIONS.glob("*.json"):
+            try:
+                if json.loads(f.read_text("utf-8-sig")).get("status") != "checked":
+                    waiting += 1
+            except (OSError, ValueError):
+                continue
+    inbox = QUEUE / "inbox"
+    info["waiting"] = waiting
+    info["jobsQueued"] = len(list(inbox.glob("*.txt"))) if inbox.is_dir() else 0
+    return info
 
 
 def undo_session(sid: str) -> dict:
@@ -364,6 +436,7 @@ def undo_session(sid: str) -> dict:
     moved to ClaudeQueue\\sessions\\<id>_undone\\<time>, so the undo can itself be undone."""
     sid = safe_id(sid)
     with _save_lock:
+        _reopen(sid)  # a finished session's backups live in completed\ until reopened
         s = load_session(sid)
     root = s.get("agentRoot") or s.get("workspace") or ""
     changed = s.get("changed") or {}
@@ -408,15 +481,20 @@ def undo_session(sid: str) -> dict:
 
 
 def list_sessions():
+    files = []
+    for d in (SESSIONS, COMPLETED):
+        if d.is_dir():
+            files += [f for f in d.glob("*.json") if not f.name.startswith(".")]
     out = []
-    if SESSIONS.is_dir():
-        for f in sorted(SESSIONS.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:60]:
-            try:
-                s = json.loads(f.read_text("utf-8"))
-                out.append({"id": s.get("id"), "title": s.get("title"), "status": s.get("status"),
-                            "updated": datetime.fromtimestamp(f.stat().st_mtime).strftime("%b %d %I:%M %p")})
-            except Exception:
-                continue
+    for f in sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)[:60]:
+        try:
+            s = json.loads(f.read_text("utf-8-sig"))
+            out.append({"id": s.get("id"), "title": s.get("title"), "status": s.get("status"),
+                        "done": f.parent == COMPLETED,
+                        "replied": any(e.get("kind") == "claude" for e in s.get("log", [])),
+                        "updated": datetime.fromtimestamp(f.stat().st_mtime).strftime("%b %d %I:%M %p")})
+        except Exception:
+            continue
     return out
 
 
@@ -511,6 +589,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"error": str(e)}, 404)
             if self.path == "/session/undo":
                 return self._json(undo_session(data.get("id")))
+            if self.path == "/claude/status":
+                return self._json(claude_status())
             if self.path == "/pickfolder":
                 return self._json({"folder": pick_folder()})
             if self.path == "/models":
@@ -621,7 +701,30 @@ def tell_user(msg):
             pass
 
 
+def claude_cli(args) -> int:
+    """Commands Claude runs to answer Nap Desk (no server needed):
+      python napdesk.py reply <session id> <text file> [--done]
+      python napdesk.py checked "<one-line summary>"
+    Text comes from a UTF-8 file so quotes and new lines survive the shell."""
+    if args[0] == "reply" and len(args) >= 3:
+        text = Path(args[2]).read_text("utf-8-sig").strip()
+        s = claude_reply(args[1], text, finished="--done" in args)
+        print(f"Replied to {s.get('id')}: {s.get('title')}" + (" (moved to completed)" if "--done" in args else ""))
+        return 0
+    if args[0] == "checked" and len(args) >= 2:
+        info = {"lastCheck": datetime.now().isoformat(timespec="seconds"),
+                "lastCheckText": datetime.now().strftime("%b %d %I:%M %p"),
+                "summary": " ".join(args[1:])[:500]}
+        atomic_write(CLAUDE_STATUS, json.dumps(info, indent=1))
+        print("Saved Claude's check time")
+        return 0
+    print(claude_cli.__doc__)
+    return 2
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ("reply", "checked"):
+        sys.exit(claude_cli(sys.argv[1:]))
     setup_logging()
     url_file = QUEUE / "napdesk.url"
     candidates = [f"http://127.0.0.1:{PORT}/"]

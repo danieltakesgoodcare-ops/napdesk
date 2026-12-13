@@ -324,5 +324,40 @@ class NapDeskTests(unittest.TestCase):
         self.assertIn("outside the project", log)
 
 
+    # ---- Claude link ----
+    def test_claude_reply_shows_and_moves_to_completed_then_reopens(self):
+        sid = "clauderep"
+        napdesk.save_session({"id": sid, "title": "Q", "status": "needs-claude-check",
+                              "log": [{"kind": "note", "mode": "chat", "t": "x", "text": "help?"}]})
+        self.assertEqual(napdesk.claude_status()["waiting"] >= 1, True)
+        napdesk.claude_reply(sid, 'Answer with "quotes"\nand lines', finished=True)
+        self.assertFalse((napdesk.SESSIONS / f"{sid}.json").exists())
+        done = json.loads((napdesk.COMPLETED / f"{sid}.json").read_text("utf-8"))
+        self.assertEqual(done["status"], "checked")
+        self.assertEqual(done["log"][-1]["kind"], "claude")
+        self.assertIn("Claude replied", (napdesk.COMPLETED / f"{sid}.md").read_text("utf-8-sig"))
+        listed = {s["id"]: s for s in napdesk.list_sessions()}
+        self.assertTrue(listed[sid]["done"] and listed[sid]["replied"])
+        self.assertEqual(napdesk.load_session(sid)["status"], "checked")
+        # the user writes in it again: it goes back to the open folder, not duplicated
+        done["log"].append({"kind": "user", "mode": "chat", "t": "y", "text": "thanks, one more"})
+        done["status"] = "needs-claude-check"
+        napdesk.save_session(done)
+        self.assertTrue((napdesk.SESSIONS / f"{sid}.json").exists())
+        self.assertFalse((napdesk.COMPLETED / f"{sid}.json").exists())
+
+    def test_page_save_keeps_a_claude_reply_it_never_saw(self):
+        sid = "claudekeep"
+        page = {"id": sid, "title": "Q", "status": "needs-claude-check",
+                "log": [{"kind": "user", "mode": "chat", "t": "1", "text": "hi"}]}
+        napdesk.save_session(json.loads(json.dumps(page)))
+        napdesk.claude_reply(sid, "Claude's answer")
+        page["log"].append({"kind": "user", "mode": "chat", "t": "2", "text": "typed before the reply showed"})
+        napdesk.save_session(page)
+        kinds = [e["kind"] for e in napdesk.load_session(sid)["log"]]
+        self.assertIn("claude", kinds)
+        self.assertEqual(len(kinds), 3)
+
+
 if __name__ == "__main__":
     unittest.main()
