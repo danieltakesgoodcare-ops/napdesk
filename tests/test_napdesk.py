@@ -27,6 +27,12 @@ class FakeOllama(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def do_DELETE(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self):
         body = json.dumps({"models": [{"name": "qwen3:8b"}, {"name": "qwen3:4b"}]}).encode()
         self.send_response(200)
@@ -148,8 +154,34 @@ class NapDeskTests(unittest.TestCase):
         self.assertIn("model not found", json.loads(body)["error"])
 
     def test_only_chat_and_generate_proxied(self):
-        code, _ = self.post("/ollama/delete", {"model": "qwen3:8b"})
-        self.assertEqual(code, 403)
+        for path in ("delete", "pull"):
+            code, _ = self.post("/ollama/" + path, {"model": "qwen3:8b"})
+            self.assertEqual(code, 403)
+
+    def test_model_names_are_checked(self):
+        for ok in ("qwen3:8b", "phi4-mini", "moondream", "hf.co/user/model:Q4_K_M", "qwen2.5-coder:14b"):
+            self.assertEqual(napdesk.model_name(ok), ok)
+        for bad in ("", "../x", "a b", "x;rm -rf", "-x", "x:" + "a" * 80):
+            with self.assertRaises(ValueError):
+                napdesk.model_name(bad)
+
+    def test_pull_streams_progress_and_refuses_bad_names(self):
+        code, body = self.post("/models/pull", {"model": "qwen3:8b"})
+        self.assertEqual(code, 200)
+        self.assertTrue(body.strip())
+        code, body = self.post("/models/pull", {"model": "x; del *"})
+        self.assertNotEqual(code, 200)
+        self.assertIn("valid model name", json.loads(body)["error"])
+
+    def test_remove_model(self):
+        code, body = self.post("/models/delete", {"model": "qwen3:4b"})
+        self.assertEqual(code, 200)
+        self.assertIn("Removed qwen3:4b", json.loads(body)["result"])
+
+    def test_pdf_without_pypdf_says_how_to_add_it(self):
+        from unittest import mock
+        with mock.patch.dict(sys.modules, {"pypdf": None}):
+            self.assertIn("pip install pypdf", napdesk.pdf_text("")["error"])
 
     def test_ollama_down_gives_clear_error(self):
         saved = napdesk.OLLAMA, napdesk.ensure_ollama
@@ -364,19 +396,6 @@ class NapDeskTests(unittest.TestCase):
                               "log": [{"kind": "note", "mode": "agent", "t": "1", "text": "check the fix"}]})
         s = napdesk.claude_reply(sid, "Looks right")
         self.assertEqual(s["log"][-1]["mode"], "agent")
-
-    def test_open_goose_checks_folder_and_opens_in_it(self):
-        from unittest import mock
-        with mock.patch.object(napdesk.shutil, "which", return_value=None):
-            self.assertIn("isn't installed", napdesk.open_goose(str(TMP))["error"])
-        with mock.patch.object(napdesk.shutil, "which", return_value="goose.exe"), \
-                mock.patch.object(napdesk.subprocess, "Popen") as popen:
-            self.assertIn("Pick a project folder", napdesk.open_goose(str(TMP / "nope"))["error"])
-            popen.assert_not_called()
-            self.assertIn("result", napdesk.open_goose(str(TMP)))
-            args, kw = popen.call_args
-            self.assertEqual(args[0], ["goose.exe", "session"])
-            self.assertEqual(Path(kw["cwd"]), TMP.resolve())
 
 
 if __name__ == "__main__":

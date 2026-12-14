@@ -23,7 +23,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.2"
+VERSION = "1.3"
 PORT = int(os.environ.get("NAPDESK_PORT", "8765"))
 HERE = Path(__file__).resolve().parent
 QUEUE = Path(os.environ.get("NAPDESK_HOME") or (Path.home() / "ClaudeQueue"))
@@ -412,6 +412,40 @@ def claude_reply(sid: str, text: str, finished: bool = False) -> dict:
     return s
 
 
+def model_name(name) -> str:
+    """Check a model name from the page before it goes to Ollama (e.g. qwen3:8b, library/x:tag)."""
+    name = str(name or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._\-/]{0,100}(:[A-Za-z0-9._\-]{1,60})?", name):
+        raise ValueError("That isn't a valid model name.")
+    return name
+
+
+def delete_model(name: str) -> dict:
+    """Remove a downloaded model from Ollama (the page asks the user first)."""
+    req = urllib.request.Request(OLLAMA + "/api/delete", data=json.dumps({"model": name}).encode(),
+                                 headers={"Content-Type": "application/json"}, method="DELETE")
+    with urllib.request.urlopen(req, timeout=60):
+        pass
+    log.info("Removed model %s", name)
+    return {"result": f"Removed {name}."}
+
+
+def pdf_text(data_b64: str) -> dict:
+    """Pull the text out of an attached PDF. Uses pypdf if it's installed (pip install pypdf)."""
+    import base64, io
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        return {"error": "To attach PDFs, install the free pypdf package once: open a terminal and run  pip install pypdf  then restart Nap Desk."}
+    raw = base64.b64decode(data_b64 or "", validate=False)
+    reader = PdfReader(io.BytesIO(raw))
+    pages = [(pg.extract_text() or "").strip() for pg in reader.pages[:300]]
+    text = "\n\n".join(f"[page {i + 1}]\n{t}" for i, t in enumerate(pages) if t)
+    if not text:
+        return {"error": "That PDF has no text to read (it may be scanned pictures). Try attaching page screenshots instead."}
+    return {"result": text[:400000], "pages": len(reader.pages)}
+
+
 def claude_status() -> dict:
     """What Nap Desk shows about Claude: last check, what's waiting, jobs for local models."""
     info = {}
@@ -427,12 +461,6 @@ def claude_status() -> dict:
                     waiting += 1
             except (OSError, ValueError):
                 continue
-    for f in SESSIONS.glob("goose_*.md") if SESSIONS.is_dir() else []:
-        try:
-            if "status: needs-claude-check" in f.read_text("utf-8-sig")[:600]:
-                waiting += 1
-        except OSError:
-            continue
     inbox = QUEUE / "inbox"
     info["waiting"] = waiting
     info["jobsQueued"] = len(list(inbox.glob("*.txt"))) if inbox.is_dir() else 0
@@ -507,22 +535,6 @@ def list_sessions():
     return out
 
 
-def open_goose(folder: str) -> dict:
-    """Open Goose (Block's free coding agent, same local models) in its own terminal
-    window in the project folder. Goose asks for approval there before risky steps,
-    and the 'Goose to Claude Queue' task copies its sessions here for Claude to check."""
-    exe = shutil.which("goose")
-    if not exe:
-        return {"error": "Goose isn't installed. Get it from https://block.github.io/goose/ (free), then try again."}
-    p = Path(folder or "").expanduser()
-    if not folder or not p.is_dir():
-        return {"error": "Pick a project folder first (the box next to 'Pick folder')."}
-    flags = 0x00000010 if os.name == "nt" else 0  # CREATE_NEW_CONSOLE: Goose gets its own window
-    subprocess.Popen([exe, "session"], cwd=str(p.resolve()), creationflags=flags)
-    log.info("Opened Goose in %s", p)
-    return {"result": f"Goose opened in a new window in {p}. Its work is sent to Claude to check."}
-
-
 def pick_folder():
     code = ("import tkinter as t,tkinter.filedialog as f;r=t.Tk();r.withdraw();"
             "r.attributes('-topmost',1);print(f.askdirectory(title='Pick a project folder') or '')")
@@ -593,7 +605,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "bad json"}, 400)
         try:
             if self.path.startswith("/ollama/"):
-                return self._proxy(self.path[len("/ollama/"):], data)
+                name = self.path[len("/ollama/"):]
+                if name not in ("chat", "generate"):  # downloads go through /models/pull
+                    return self._json({"error": "not allowed"}, 403)
+                return self._proxy(name, data)
             if self.path.startswith("/tool/"):
                 name = self.path[len("/tool/"):]
                 if name not in TOOLS:
@@ -616,10 +631,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(undo_session(data.get("id")))
             if self.path == "/claude/status":
                 return self._json(claude_status())
-            if self.path == "/goose/open":
-                return self._json(open_goose(data.get("folder", "")))
             if self.path == "/pickfolder":
                 return self._json({"folder": pick_folder()})
+            if self.path == "/file/pdf":
+                return self._json(pdf_text(data.get("data", "")))
+            if self.path == "/models/pull":
+                name = model_name(data.get("model"))
+                log.info("Downloading model %s", name)
+                return self._proxy("pull", {"model": name, "stream": True})
+            if self.path == "/models/delete":
+                return self._json(delete_model(model_name(data.get("model"))))
             if self.path == "/models":
                 ok = ensure_ollama()
                 if not ok:
@@ -662,7 +683,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise RuntimeError("Can't reach Ollama. Is it installed and running?")
 
     def _proxy(self, path, data):
-        if path not in ("chat", "generate"):
+        if path not in ("chat", "generate", "pull"):
             return self._json({"error": "not allowed"}, 403)
         try:
             resp = self._open_ollama(path, data)

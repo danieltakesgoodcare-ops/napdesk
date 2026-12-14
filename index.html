@@ -91,6 +91,30 @@
 
   footer { border-top: 1px solid var(--line); padding: 12px 18px; display: flex; gap: 10px; align-items: flex-end; }
   footer textarea { flex: 1; min-height: 46px; max-height: 220px; resize: vertical; }
+  .footer-wrap { border-top: 1px solid var(--line); }
+  .footer-wrap footer { border-top: none; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 18px 0; }
+  .chip { background: var(--panel2); border: 1px solid var(--line); border-radius: 999px; padding: 2px 6px 2px 10px; font-size: 12.5px; display: flex; gap: 6px; align-items: center; }
+  .chip button { padding: 0 6px; border-radius: 999px; font-size: 12px; }
+  .chip.img { border-color: #4b3a75; }
+  body.dragging main { outline: 2px dashed var(--accent); outline-offset: -6px; }
+  .council { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+
+  /* models tab */
+  .models-wrap { max-width: 1100px; margin: 0 auto; }
+  .models-wrap h2 { font-size: 16px; margin: 18px 0 8px; }
+  .models-wrap h2:first-child { margin-top: 0; }
+  .mgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; }
+  .mcard { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; font-size: 13.5px; }
+  .mcard .n { font-family: var(--mono); font-size: 13.5px; color: var(--accent); }
+  .mcard .d { color: var(--dim); font-size: 12.5px; flex: 1; }
+  .mcard .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .tag { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line); color: var(--dim); }
+  .tag.fast { color: var(--ok); border-color: #2f5a41; } .tag.slow { color: var(--warn); border-color: #5c4a22; }
+  .bar { height: 6px; background: var(--panel2); border-radius: 3px; overflow: hidden; }
+  .bar i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .3s; }
+  .auto-table { display: grid; grid-template-columns: 170px 1fr; gap: 8px 12px; align-items: center; max-width: 700px; font-size: 13.5px; }
+  .auto-table .hint { grid-column: 2; font-size: 12px; margin-top: -6px; }
   .spin { display: inline-block; width: 10px; height: 10px; border: 2px solid var(--dim); border-top-color: transparent; border-radius: 50%; animation: s .8s linear infinite; }
   @keyframes s { to { transform: rotate(360deg); } }
 </style>
@@ -118,21 +142,25 @@
     <button class="tab active" data-tab="chat">Chat</button>
     <button class="tab" data-tab="askall">Ask all models</button>
     <button class="tab" data-tab="agent">Code agent</button>
+    <button class="tab" data-tab="models">Models</button>
     <span class="status" id="status">Connecting to Ollama…</span>
   </header>
 
   <div class="controls" data-for="chat">
     <span>Model</span><select id="chatModel"></select>
-    <span class="hint">Keeps the conversation going with one model.</span>
+    <span class="hint" id="chatHint">Auto picks a model for each message. Pick one yourself to keep it fixed.</span>
   </div>
   <div class="controls" data-for="askall" hidden>
-    <span class="hint">Every model answers the same question, one after another. Good for comparing or getting a second opinion.</span>
+    <span>Ask</span><div class="council" id="council"></div>
+    <span class="hint">The ticked models answer the same question, one after another.</span>
+  </div>
+  <div class="controls" data-for="models" hidden>
+    <span class="hint">Download more models, remove ones you don't use, and choose what Auto picks.</span>
   </div>
   <div class="controls" data-for="agent" hidden>
     <span>Model</span><select id="agentModel"></select>
     <input type="text" class="grow" id="workspace" placeholder="Project folder, e.g. C:\Users\you\Projects\my-app">
     <button id="pickFolder">Pick folder</button>
-    <button id="openGoose" title="Opens Goose, a stronger free coding agent, in its own window in this folder. Claude checks its work too.">Open Goose here</button>
     <label class="chk"><input type="checkbox" id="autoWrite"> Auto-approve file edits</label>
     <label class="chk"><input type="checkbox" id="autoRun"> Auto-approve commands</label>
   </div>
@@ -140,12 +168,18 @@
   <section class="pane active" id="pane-chat"></section>
   <section class="pane" id="pane-askall"></section>
   <section class="pane" id="pane-agent"></section>
+  <section class="pane" id="pane-models"><div class="models-wrap" id="modelsWrap"></div></section>
 
-  <footer>
-    <textarea id="input" placeholder="Ask something… (Enter to send, Shift+Enter for a new line)"></textarea>
-    <button class="primary" id="send">Send</button>
-    <button class="danger" id="stop" hidden>Stop</button>
-  </footer>
+  <div class="footer-wrap" id="footerWrap">
+    <div class="chips" id="chips" hidden></div>
+    <footer>
+      <button id="attach" title="Attach files: text, code, PDFs or images. You can also drag files here or paste an image.">📎 Attach</button>
+      <input type="file" id="fileInput" multiple hidden>
+      <textarea id="input" placeholder="Ask something… (Enter to send, Shift+Enter for a new line)"></textarea>
+      <button class="primary" id="send">Send</button>
+      <button class="danger" id="stop" hidden>Stop</button>
+    </footer>
+  </div>
 </main>
 
 <script>
@@ -363,26 +397,39 @@ async function renderClaudeBox() {
 }
 
 // ---------------- chat ----------------
-async function runChat(text) {
-  const model = $("#chatModel").value;
-  log({ kind: "user", mode: "chat", text }); addMsg("chat", "user", "You · " + now(), text);
-  session.chat.push({ role: "user", content: text });
-  const body = addMsg("chat", "", model, "…");
-  const answer = await streamChat(model, session.chat, (t) => { body.innerHTML = md(t); scrollDown("chat"); }, { num_ctx: 8192, num_predict: 4096 });
+const NO_VISION = "None of your models can look at images yet. Download one in the Models tab (for example qwen2.5vl:7b or gemma3:4b).";
+async function runChat(text, files = []) {
+  const f = withFiles(text, files);
+  const { model, label } = chooseModel($("#chatModel"), text, "chat", f.images.length > 0);
+  if (!model) throw new Error(NO_VISION);
+  log({ kind: "user", mode: "chat", text: f.shown, files: f.names }); addMsg("chat", "user", "You · " + now(), f.shown);
+  const msg = { role: "user", content: f.content };
+  if (f.images.length) msg.images = f.images;
+  session.chat.push(msg);
+  const body = addMsg("chat", "", label, "…");
+  const ctx = f.content.length > 12000 ? 32768 : 8192;  // room for attached files
+  let answer;
+  try { answer = await streamChat(model, session.chat, (t) => { body.innerHTML = md(t); scrollDown("chat"); }, { num_ctx: ctx, num_predict: 4096 }); }
+  finally { dropImages(session.chat); }
   session.chat.push({ role: "assistant", content: answer });
   log({ kind: "assistant", mode: "chat", model, text: answer }); save();
 }
 
 // ---------------- ask all ----------------
-async function runAskAll(text) {
-  log({ kind: "user", mode: "askall", text }); addMsg("askall", "user", "You · " + now(), text); save();
+async function runAskAll(text, files = []) {
+  const f = withFiles(text, files);
+  log({ kind: "user", mode: "askall", text: f.shown, files: f.names }); addMsg("askall", "user", "You · " + now(), f.shown); save();
   const grid = document.createElement("div"); grid.className = "grid"; pane("askall").appendChild(grid);
-  for (const m of chatModels()) {
+  const ctx = f.content.length > 12000 ? 32768 : 8192;
+  for (const m of councilModels()) {
     if (stopFlag) break;
     const body = addMsg("askall", "", m, "", grid);
     body.innerHTML = '<span class="spin"></span>';
     let answer;
-    try { answer = await streamChat(m, [{ role: "user", content: text }], (t) => { body.innerHTML = md(t); }, { num_ctx: 8192, num_predict: 4096 }); }
+    const sees = f.images.length && VISION.test(m);
+    const msg = { role: "user", content: f.content + (f.images.length && !sees ? "\n\n(Images were attached, but this model can't see images.)" : "") };
+    if (sees) msg.images = f.images;
+    try { answer = await streamChat(m, [msg], (t) => { body.innerHTML = md(t); }, { num_ctx: ctx, num_predict: 4096 }); }
     catch (e) { answer = "[error] " + e.message; body.innerHTML = md(answer); }
     log({ kind: "assistant", mode: "askall", model: m, text: answer }); save();
   }
@@ -441,14 +488,16 @@ function approve(card, label) {
   });
 }
 
-async function runAgent(text) {
+async function runAgent(text, files = []) {
   const root = $("#workspace").value.trim();
   if (!root) { alert("Pick a project folder first."); return; }
   session.workspace = root;
-  const model = $("#agentModel").value;
-  log({ kind: "user", mode: "agent", text }); addMsg("agent", "user", "You · " + now(), text); save();
+  const f = withFiles(text, files.filter((a) => a.kind === "text"));
+  if (files.some((a) => a.kind === "image")) setStatus("The code agent can't use images, so they were left out.");
+  const { model } = chooseModel($("#agentModel"), text, "agent", false);
+  log({ kind: "user", mode: "agent", text: f.shown, files: f.names }); addMsg("agent", "user", "You · " + now(), f.shown + ($("#agentModel").value === "auto" ? `\n(Auto: ${model})` : "")); save();
   if (!session.agent.length || session.agentRoot !== root) { session.agent = [{ role: "system", content: agentSystem(root) }]; session.agentRoot = root; }
-  session.agent.push({ role: "user", content: text });
+  session.agent.push({ role: "user", content: f.content });
   for (let step = 0; step < 40 && !stopFlag; step++) {
     setStatus(`Agent working (step ${step + 1})…`);
     let msg;
@@ -503,19 +552,213 @@ async function runAgent(text) {
   }
 }
 
+// ---------------- models: catalog, auto, downloads ----------------
+// A starter list of free Ollama models. Sizes are the download size; under ~6 GB runs
+// quickly on most gaming laptops, bigger ones still work but answer slower.
+const CATALOG = [
+  { n: "qwen3:4b", gb: 2.5, kind: ["general", "quick"], d: "Fast all-rounder. Good default for quick questions." },
+  { n: "qwen3:8b", gb: 5.2, kind: ["general", "thinking"], d: "Smarter all-rounder. Better at explaining and planning." },
+  { n: "qwen3:14b", gb: 9.3, kind: ["general", "thinking"], d: "Stronger still, for hard questions. Slower." },
+  { n: "llama3.2:3b", gb: 2.0, kind: ["quick"], d: "Very fast and light. Simple questions and rewording." },
+  { n: "llama3.1:8b", gb: 4.9, kind: ["general", "writing"], d: "Meta's general model. Natural writing style." },
+  { n: "mistral:7b", gb: 4.1, kind: ["writing"], d: "Good at writing, summaries and emails." },
+  { n: "gemma3:4b", gb: 3.3, kind: ["general", "vision"], d: "Google's small model. Can also look at images." },
+  { n: "gemma3:12b", gb: 8.1, kind: ["general", "vision", "writing"], d: "Google's bigger model. Strong writer, reads images. Slower." },
+  { n: "phi4-mini", gb: 2.5, kind: ["thinking", "quick"], d: "Microsoft's small model. Good at math and logic for its size." },
+  { n: "phi4:14b", gb: 9.1, kind: ["thinking"], d: "Microsoft's bigger model. Math, logic, step-by-step. Slower." },
+  { n: "deepseek-r1:8b", gb: 5.2, kind: ["thinking"], d: "Thinks step by step before answering. Math and tricky problems." },
+  { n: "qwen2.5-coder:7b", gb: 4.7, kind: ["code"], d: "Writes and fixes code." },
+  { n: "qwen2.5-coder:14b", gb: 9.0, kind: ["code"], d: "Better code model. Slower." },
+  { n: "deepseek-coder-v2:16b", gb: 8.9, kind: ["code"], d: "Strong code model. Slower." },
+  { n: "qwen2.5vl:7b", gb: 6.0, kind: ["vision"], d: "Reads images, screenshots and photos of pages." },
+  { n: "llava:7b", gb: 4.7, kind: ["vision"], d: "Describes images. Older but light." },
+  { n: "moondream", gb: 1.7, kind: ["vision", "quick"], d: "Tiny image model. Quick looks at pictures." },
+  { n: "granite3.3:8b", gb: 4.9, kind: ["general", "writing"], d: "IBM's model. Careful, business-style answers." },
+  { n: "gpt-oss:20b", gb: 14, kind: ["thinking"], d: "OpenAI's open model. Strong but big and slow on a laptop." },
+];
+const VISION = /(vl|vision|llava|gemma3(?!:1b)|moondream|minicpm-v|bakllava|llama4|mistral-small3)/i;
+const AUTO_ROLES = [
+  { k: "quick", label: "Quick questions", hint: "Short messages.", prefer: ["qwen3:4b", "llama3.2:3b", "phi4-mini", "qwen3:8b"] },
+  { k: "general", label: "Everyday", hint: "Most messages.", prefer: ["qwen3:8b", "llama3.1:8b", "gemma3:12b", "qwen3:4b"] },
+  { k: "thinking", label: "Hard thinking", hint: "Long messages, math, plans, 'explain why', 'step by step'.", prefer: ["qwen3:14b", "phi4:14b", "deepseek-r1:8b", "qwen3:8b"] },
+  { k: "writing", label: "Writing", hint: "Emails, essays, summaries, rewrites.", prefer: ["gemma3:12b", "mistral:7b", "llama3.1:8b", "qwen3:8b"] },
+  { k: "code", label: "Code questions", hint: "Messages with code or coding words (in Chat).", prefer: ["qwen2.5-coder:14b", "qwen2.5-coder:7b", "deepseek-coder-v2:16b", "qwen3:8b"] },
+  { k: "vision", label: "Images", hint: "When you attach a picture.", prefer: ["qwen2.5vl:7b", "gemma3:12b", "gemma3:4b", "llava:7b", "moondream"] },
+  { k: "agent", label: "Code agent", hint: "Needs a model that's good with tools.", prefer: ["qwen3:8b", "qwen3:14b", "qwen2.5-coder:7b", "qwen3:4b"] },
+];
+const store = {
+  get(k, d) { try { return JSON.parse(localStorage.getItem("napdesk." + k)) ?? d; } catch { return d; } },
+  set(k, v) { localStorage.setItem("napdesk." + k, JSON.stringify(v)); },
+};
+let modelInfo = {};   // name -> {size}
+function installed(n) { return models.includes(n) || models.includes(n + ":latest"); }
+function realName(n) { return models.includes(n) ? n : models.includes(n + ":latest") ? n + ":latest" : n; }
+function autoFor(role) {
+  const r = AUTO_ROLES.find((x) => x.k === role);
+  const picked = store.get("auto", {})[role];
+  if (picked && installed(picked)) return realName(picked);
+  for (const p of r.prefer) if (installed(p)) return realName(p);
+  if (role === "vision") return chatModels().find((m) => VISION.test(m)) || null;
+  return chatModels()[0];
+}
+function guessRole(text, mode) {
+  if (mode === "agent") return "agent";
+  const t = text.toLowerCase();
+  if (/```|\b(code|function|bug|error|traceback|exception|python|javascript|typescript|java|c\+\+|html|css|sql|regex|script|compile|stack trace|api)\b/.test(t)) return "code";
+  if (/\b(email|essay|rewrite|reword|summar|paragraph|letter|cover letter|proofread|draft|caption|poem|story)\b/.test(t)) return "writing";
+  if (text.length > 700 || /\b(why|explain|analy[sz]e|compare|plan|step by step|prove|calculate|solve|math|equation|derive|pros and cons)\b/.test(t)) return "thinking";
+  if (text.length < 90) return "quick";
+  return "general";
+}
+// Which model answers this message: the picked one, or Auto's choice. Images need a vision model.
+function chooseModel(sel, text, mode, hasImages) {
+  let role = null, model = sel.value;
+  if (model === "auto") { role = hasImages ? "vision" : guessRole(text, mode); model = autoFor(role); }
+  else if (hasImages && !VISION.test(model)) { role = "vision"; model = autoFor("vision"); }
+  return { model, label: role ? `${model} · Auto: ${AUTO_ROLES.find((r) => r.k === role).label.toLowerCase()}` : model };
+}
+
+const gb = (bytes) => (bytes / 1e9).toFixed(1) + " GB";
+function speedTag(size) { return size <= 6.2 ? '<span class="tag fast">fast</span>' : '<span class="tag slow">slower</span>'; }
+function renderModelsPane() {
+  const w = $("#modelsWrap");
+  const inst = chatModels();
+  const auto = store.get("auto", {});
+  let h = `<h2>Installed (${inst.length})</h2><div class="mgrid">`;
+  for (const m of inst) {
+    const c = CATALOG.find((x) => realName(x.n) === m);
+    const size = modelInfo[m]?.size || 0;
+    h += `<div class="mcard"><div class="n">${esc(m)}</div><div class="d">${esc(c?.d || "Installed model.")}</div>
+      <div class="row">${size ? `<span class="tag">${gb(size)}</span>${speedTag(size / 1e9)}` : ""}${VISION.test(m) ? '<span class="tag">images</span>' : ""}
+      <span style="margin-left:auto"></span><button data-use="${esc(m)}">Chat with it</button><button class="danger" data-del="${esc(m)}">Remove</button></div></div>`;
+  }
+  h += `</div><h2>Auto picks</h2><div class="hint" style="margin-bottom:8px">When a model box is set to <b>Auto</b>, Nap Desk looks at each message and picks the model below. "Best installed" follows the order shown in each list.</div><div class="auto-table">`;
+  for (const r of AUTO_ROLES) {
+    const opts = [`<option value="">Best installed (now ${esc(autoFor(r.k) || "none")})</option>`].concat(
+      (r.k === "vision" ? inst.filter((m) => VISION.test(m)) : inst).map((m) => `<option ${auto[r.k] === m ? "selected" : ""}>${esc(m)}</option>`));
+    h += `<label>${esc(r.label)}</label><select data-auto="${r.k}">${opts.join("")}</select><div class="hint">${esc(r.hint)}</div>`;
+  }
+  h += `</div><h2>Get more models</h2><div class="hint" style="margin-bottom:8px">Free models from the Ollama library. They download once, then run offline on this computer.</div><div class="mgrid">`;
+  for (const c of CATALOG.filter((x) => !installed(x.n))) {
+    h += `<div class="mcard"><div class="n">${esc(c.n)}</div><div class="d">${esc(c.d)}</div>
+      <div class="row"><span class="tag">${c.gb} GB</span>${speedTag(c.gb)}${c.kind.map((k) => `<span class="tag">${k}</span>`).join("")}
+      <span style="margin-left:auto"></span><button class="primary" data-pull="${esc(c.n)}">Download</button></div><div class="bar" hidden><i></i></div><div class="d pst"></div></div>`;
+  }
+  h += `</div><h2>Any other model</h2><div class="row" style="display:flex;gap:8px;max-width:620px">
+    <input type="text" id="pullName" class="grow" style="flex:1" placeholder="Name from ollama.com/library, e.g. mistral-nemo:12b">
+    <button class="primary" id="pullOther">Download</button></div><div class="hint" id="pullOtherStatus"></div>`;
+  w.innerHTML = h;
+  w.querySelectorAll("[data-use]").forEach((b) => (b.onclick = () => { $("#chatModel").value = b.dataset.use; setTab("chat"); }));
+  w.querySelectorAll("[data-del]").forEach((b) => (b.onclick = () => removeModel(b.dataset.del)));
+  w.querySelectorAll("[data-auto]").forEach((s) => (s.onchange = () => { const a = store.get("auto", {}); a[s.dataset.auto] = s.value || undefined; store.set("auto", a); renderModelsPane(); }));
+  w.querySelectorAll("[data-pull]").forEach((b) => (b.onclick = () => { const card = b.closest(".mcard"); pullModel(b.dataset.pull, b, card.querySelector(".bar"), card.querySelector(".pst")); }));
+  $("#pullOther").onclick = () => { const n = $("#pullName").value.trim(); if (n) pullModel(n, $("#pullOther"), null, $("#pullOtherStatus")); };
+}
+const pulling = new Set();
+async function pullModel(name, btn, bar, st) {
+  if (pulling.has(name)) return;
+  pulling.add(name); btn.disabled = true; if (bar) bar.hidden = false;
+  st.textContent = "Starting download…";
+  try {
+    const r = await fetch("/models/pull", { method: "POST", headers: { "Content-Type": "application/json", "X-Token": TOKEN }, body: JSON.stringify({ model: name }) });
+    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || r.statusText); }
+    const reader = r.body.getReader(); const dec = new TextDecoder(); let buf = "", ok = false;
+    while (true) {
+      const { value, done } = await reader.read(); if (done) break;
+      buf += dec.decode(value, { stream: true }); let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (!line) continue;
+        const j = JSON.parse(line);
+        if (j.error) throw new Error(j.error);
+        if (j.total && j.completed) { const pct = Math.floor(j.completed / j.total * 100); if (bar) bar.firstElementChild.style.width = pct + "%"; st.textContent = `Downloading ${gb(j.completed)} of ${gb(j.total)} (${pct}%)`; }
+        else if (j.status) st.textContent = j.status === "success" ? "Done" : j.status;
+        if (j.status === "success") ok = true;
+      }
+    }
+    if (!ok) throw new Error("The download stopped before it finished. Press Download again to carry on.");
+    st.textContent = "Installed";
+    await loadModels();
+  } catch (e) { st.textContent = "Couldn't download: " + e.message; btn.disabled = false; }
+  pulling.delete(name);
+}
+async function removeModel(name) {
+  if (busy) { setStatus("Wait for the current answer to finish first."); return; }
+  if (!confirm(`Remove ${name} from this computer?\n\nIt frees up disk space. You can download it again any time from this tab.`)) return;
+  try { const r = await api("/models/delete", { model: name }); setStatus(r.result); await loadModels(); }
+  catch (e) { setStatus("Couldn't remove: " + e.message); }
+}
+function renderCouncil() {
+  const box = $("#council"); const picked = store.get("council", null);
+  box.innerHTML = chatModels().map((m) => `<label class="chk"><input type="checkbox" value="${esc(m)}" ${!picked || picked.includes(m) ? "checked" : ""}> ${esc(m)}</label>`).join("");
+  box.querySelectorAll("input").forEach((c) => (c.onchange = () => store.set("council", [...box.querySelectorAll("input:checked")].map((x) => x.value))));
+}
+function councilModels() {
+  const picked = store.get("council", null);
+  const list = picked ? chatModels().filter((m) => picked.includes(m)) : chatModels();
+  return list.length ? list : chatModels();
+}
+
+// ---------------- attachments ----------------
+let attachments = [];   // {name, kind: "text"|"image", text?, b64?}
+const TEXT_EXT = /\.(txt|md|markdown|csv|tsv|json|jsonl|xml|yaml|yml|toml|ini|cfg|conf|log|html?|css|scss|js|mjs|cjs|ts|tsx|jsx|py|ipynb|java|kt|c|h|cpp|hpp|cc|cs|go|rs|rb|php|swift|m|r|sql|sh|bash|ps1|psm1|bat|cmd|lua|pl|dart|vue|svelte|tex|bib|srt|vtt|env\.example|gitignore|dockerfile|makefile)$/i;
+const MAX_TEXT = 200000, MAX_IMAGE = 15 * 1024 * 1024;
+function fileB64(f) {
+  return new Promise((ok, bad) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(",")[1] || ""); r.onerror = () => bad(r.error); r.readAsDataURL(f); });
+}
+async function addFiles(files) {
+  for (const f of files) {
+    try {
+      if (f.type.startsWith("image/")) {
+        if (f.size > MAX_IMAGE) { setStatus(`${f.name} is too big (max 15 MB).`); continue; }
+        attachments.push({ name: f.name || "pasted image.png", kind: "image", b64: await fileB64(f) });
+      } else if (/\.pdf$/i.test(f.name) || f.type === "application/pdf") {
+        setStatus(`Reading ${f.name}…`);
+        const r = await api("/file/pdf", { data: await fileB64(f) });
+        attachments.push({ name: f.name, kind: "text", text: r.result });
+        setStatus(`${f.name}: ${r.pages} pages read`);
+      } else if (f.type.startsWith("text/") || TEXT_EXT.test(f.name) || f.type === "application/json") {
+        let t = await f.text();
+        if (t.length > MAX_TEXT) { t = t.slice(0, MAX_TEXT) + "\n[...cut: the file was too long to send in full]"; setStatus(`${f.name} was long, so only the first part is attached.`); }
+        attachments.push({ name: f.name, kind: "text", text: t });
+      } else setStatus(`Can't attach ${f.name}: Nap Desk reads text, code, PDFs and images.`);
+    } catch (e) { setStatus(`Couldn't attach ${f.name}: ${e.message}`); }
+  }
+  renderChips();
+}
+function renderChips() {
+  const box = $("#chips"); box.hidden = !attachments.length;
+  box.innerHTML = attachments.map((a, i) => `<span class="chip ${a.kind === "image" ? "img" : ""}">${a.kind === "image" ? "🖼" : "📄"} ${esc(a.name)}<button data-i="${i}" title="Remove">×</button></span>`).join("");
+  box.querySelectorAll("button").forEach((b) => (b.onclick = () => { attachments.splice(+b.dataset.i, 1); renderChips(); }));
+}
+// Turn the typed text + attachments into what the model gets, and a short line for the log.
+function withFiles(text, files) {
+  const texts = files.filter((a) => a.kind === "text");
+  const images = files.filter((a) => a.kind === "image");
+  let content = text;
+  for (const a of texts) content += `\n\n--- Attached file: ${a.name} ---\n${a.text}\n--- End of ${a.name} ---`;
+  const names = files.map((a) => a.name);
+  return { content, images: images.map((a) => a.b64), shown: text + (names.length ? `\n\n📎 ${names.join(", ")}` : ""), names };
+}
+// Pictures make saved sessions huge; once answered, keep a note instead of the image data.
+function dropImages(msgs) { for (const m of msgs) if (m.images) { m.content += `\n[${m.images.length} image(s) were attached here]`; delete m.images; } }
+
 // ---------------- wiring ----------------
 function chatModels() { return models.filter((m) => !/embed/i.test(m)); }
 function setStatus(t) { $("#status").textContent = t; }
-function fillSelect(sel, prefer) {
-  sel.innerHTML = chatModels().map((m) => `<option>${esc(m)}</option>`).join("");
-  const p = prefer.find((x) => models.includes(x)); if (p) sel.value = p;
+function fillSelect(sel, key) {
+  const keep = sel.value || store.get(key, "auto");
+  sel.innerHTML = `<option value="auto">Auto (picks for you)</option>` + chatModels().map((m) => `<option>${esc(m)}</option>`).join("");
+  sel.value = keep === "auto" || chatModels().includes(keep) ? keep : "auto";
+  sel.onchange = () => store.set(key, sel.value);
 }
 async function loadModels() {
   try {
     const j = await api("/models");
     models = (j.models || []).map((m) => m.name).sort();
-    fillSelect($("#chatModel"), ["qwen3:8b", "qwen3:4b"]);
-    fillSelect($("#agentModel"), ["qwen3:8b", "qwen2.5-coder:7b", "qwen3:4b"]);
+    modelInfo = Object.fromEntries((j.models || []).map((m) => [m.name, m]));
+    fillSelect($("#chatModel"), "chatModel");
+    fillSelect($("#agentModel"), "agentModel");
+    renderCouncil(); renderModelsPane();
     loadModels.tries = 0;
     setStatus(`Ollama ready · ${chatModels().length} models`);
   } catch (e) {
@@ -529,21 +772,26 @@ function setTab(t) {
   document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === t));
   document.querySelectorAll(".controls").forEach((c) => (c.hidden = c.dataset.for !== t));
   document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("active", p.id === "pane-" + t));
+  $("#footerWrap").hidden = t === "models";
+  if (t === "models") renderModelsPane();
   $("#input").placeholder = t === "agent" ? "Describe the coding task, e.g. 'Add a dark mode toggle to settings.html'" : "Ask something… (Enter to send, Shift+Enter for a new line)";
 }
 async function send() {
-  const text = $("#input").value.trim();
+  let text = $("#input").value.trim();
   if (busy) { setStatus("Still working on the last one. Wait, or press Stop."); return; }
-  if (!text) return;
+  if (tab === "models") return;
+  if (!text && !attachments.length) return;
+  if (!text) text = "Please look at the attached file(s).";
   if (!models.length) { await loadModels(); if (!models.length) return; }
+  const files = attachments; attachments = []; renderChips();
   $("#input").value = "";
   busy = true; stopFlag = false;
   $("#send").hidden = true; $("#stop").hidden = false;
   const running = tab;
   try {
-    if (running === "chat") await runChat(text);
-    else if (running === "askall") await runAskAll(text);
-    else await runAgent(text);
+    if (running === "chat") await runChat(text, files);
+    else if (running === "askall") await runAskAll(text, files);
+    else await runAgent(text, files);
   } catch (e) { if (e.name !== "AbortError") addMsg(running, "", "error", e.message); }
   busy = false; controller = null;
   $("#send").hidden = false; $("#stop").hidden = true;
@@ -558,10 +806,14 @@ $("#input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shi
 $("#newSess").onclick = () => { if (!busy) newSession(); };
 $("#undoBtn").onclick = undoSession;
 $("#pickFolder").onclick = async () => { const { folder } = await api("/pickfolder"); if (folder) { $("#workspace").value = folder.replace(/\//g, "\\"); session.workspace = $("#workspace").value; } };
-$("#openGoose").onclick = async () => {
-  try { const r = await api("/goose/open", { folder: $("#workspace").value.trim() }); setStatus(r.error || r.result); }
-  catch (e) { setStatus("Couldn't open Goose: " + e.message); }
-};
+$("#attach").onclick = () => $("#fileInput").click();
+$("#fileInput").onchange = () => { addFiles([...$("#fileInput").files]); $("#fileInput").value = ""; };
+let dragDepth = 0;
+document.addEventListener("dragenter", (e) => { if (e.dataTransfer?.types?.includes("Files")) { dragDepth++; document.body.classList.add("dragging"); } });
+document.addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; document.body.classList.remove("dragging"); } });
+document.addEventListener("dragover", (e) => e.preventDefault());
+document.addEventListener("drop", (e) => { e.preventDefault(); dragDepth = 0; document.body.classList.remove("dragging"); if (tab !== "models" && e.dataTransfer?.files?.length) addFiles([...e.dataTransfer.files]); });
+$("#input").addEventListener("paste", (e) => { const imgs = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith("image/")); if (imgs.length) { e.preventDefault(); addFiles(imgs); } });
 $("#workspace").onchange = () => { session.workspace = $("#workspace").value.trim(); };
 $("#addNote").onclick = () => {
   const t = $("#noteText").value.trim(); if (!t) return;

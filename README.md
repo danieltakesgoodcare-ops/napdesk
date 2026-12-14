@@ -10,8 +10,10 @@ Nap Desk is a small app that runs on your own computer. When Claude (or any clou
 
 ## What it does
 
-- **Chat**: talk to one local model.
-- **Ask all models**: send one question to every model you have installed and compare the answers side by side.
+- **Chat**: talk to a local model. Leave the model box on **Auto** and Nap Desk picks one for each message (a code model for code, a vision model for pictures, a fast one for short questions, a bigger one for hard ones), or pick one yourself.
+- **Ask all models**: send one question to the models you tick and compare the answers side by side.
+- **Models tab** (1.3): see what's installed, download more free models from a built-in list (or any name from the Ollama library) with a progress bar, remove ones you don't use, and choose which model Auto uses for each kind of message.
+- **Attach files** (1.3): add text, code, PDFs or images to a message with 📎 Attach, drag and drop, or paste a screenshot. Images go to a model that can see them. PDFs need the free `pypdf` package (`pip install pypdf`).
 - **Code agent**: a local model works in a project folder you pick. It can list, read and search files, write files and run commands.
   - Edits are backed up first, and **Undo this session's file changes** puts the originals back.
   - Risky commands (delete, move, install, reset) wait for you to click **Approve**.
@@ -40,8 +42,6 @@ Nap Desk is a small app that runs on your own computer. When Claude (or any clou
   `python napdesk.py reply <session id> <reply.txt> [--done]` and its answer appears in purple inside that session, even while the page is open.
   `--done` moves the finished session to `ClaudeQueue\completed\sessions` (it reopens if you write in it again).
 - After each check it runs `python napdesk.py checked "<summary>"`, and the box at the top left shows when it last checked, what's waiting, and how many jobs it left in the queue for the local models.
-
-- **Open Goose here** (Code agent tab) opens [Goose](https://block.github.io/goose/), a stronger free coding agent, in its own terminal window in the project folder, on the same local models. Goose asks before risky steps.
 
 Nothing is sent anywhere except to Ollama on your own computer.
 
