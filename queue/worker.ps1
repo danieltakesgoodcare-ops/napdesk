@@ -40,7 +40,7 @@ if (-not $have) { Write-Log 'Ollama has no chat models installed; nothing to do.
 function Get-Model($text) {
     $codey = $text -match '(?i)\b(code|script|function|bug|error|python|javascript|typescript|powershell|html|css|sql|regex|class|api|json|test)\b'
     if ($codey -and $have -contains 'qwen2.5-coder:7b') { return 'qwen2.5-coder:7b' }
-    foreach ($m in 'qwen3:8b', 'qwen3:4b') { if ($have -contains $m) { return $m } }
+    foreach ($m in 'qwen3:8b', 'qwen3.5:4b', 'qwen3:4b') { if ($have -contains $m) { return $m } }
     return $have[0]
 }
 
