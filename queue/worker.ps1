@@ -38,7 +38,8 @@ $have = @($tags.models | ForEach-Object name | Where-Object { $_ -notmatch 'embe
 if (-not $have) { Write-Log 'Ollama has no chat models installed; nothing to do.'; exit 1 }
 
 function Get-Model($text) {
-    $codey = $text -match '(?i)\b(code|script|function|bug|error|python|javascript|typescript|powershell|html|css|sql|regex|class|api|json|test)\b'
+    # Everyday words (class, test, function, JSON, script) don't count: they sent study and writing prompts to the coding model.
+    $codey = $text -match '(?i)```|\b(coding|source code|codebase|debug|debugging|refactor|regex|python|javascript|typescript|powershell|bash|html|css|sql|java|matlab|verilog|vhdl|arduino)\b|\bc\+\+|\b(write|fix|review)\b.{0,30}\b(code|function|bug|unit tests?)\b'
     if ($codey -and $have -contains 'qwen2.5-coder:7b') { return 'qwen2.5-coder:7b' }
     foreach ($m in 'qwen3:8b', 'qwen3.5:4b', 'qwen3:4b') { if ($have -contains $m) { return $m } }
     return $have[0]

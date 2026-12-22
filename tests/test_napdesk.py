@@ -1,9 +1,11 @@
 """Tests for Nap Desk. Run from the NapDesk folder:  python -m unittest discover tests
 They use a fake Ollama and a temporary ClaudeQueue, so nothing real is touched."""
+import base64
 import json
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -398,6 +400,23 @@ class NapDeskTests(unittest.TestCase):
                               "log": [{"kind": "note", "mode": "agent", "t": "1", "text": "check the fix"}]})
         s = napdesk.claude_reply(sid, "Looks right")
         self.assertEqual(s["log"][-1]["mode"], "agent")
+
+
+@unittest.skipUnless(os.name == "nt", "the queue worker is a Windows script")
+class QueueWorker(unittest.TestCase):
+    def test_only_real_code_prompts_go_to_the_coding_model(self):
+        text = (HERE / "queue" / "worker.ps1").read_text(encoding="utf-8")
+        picker = text[text.index("function Get-Model"):text.index("foreach ($job in $jobs)")]
+        code = ["Write a Python script to rename files", "fix the bug in this", "Write a function that sorts a list",
+                "Explain this MATLAB plot command", "```\nx = 1\n```", "help with my C++ homework"]
+        plain = ["Summarize my class notes", "Make a study guide for my test", "Explain the transfer function",
+                 "Write 15 scenes, one JSON object per line", "Write a video script about DAJ", "find a promo code"]
+        lines = ["$have = 'qwen2.5-coder:7b', 'qwen3:8b'", picker]
+        lines += ["Get-Model ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s')))"
+                  % base64.b64encode(p.encode()).decode() for p in code + plain]
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", "-"], input="\n".join(lines) + "\n\n",
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.stdout.split(), ["qwen2.5-coder:7b"] * len(code) + ["qwen3:8b"] * len(plain), out.stderr)
 
 
 if __name__ == "__main__":
