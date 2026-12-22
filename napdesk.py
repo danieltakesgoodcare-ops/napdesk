@@ -228,7 +228,9 @@ ALWAYS_ASK = re.compile(
     r"icacls|takeown|attrib|robocopy)\b"
     r"|\bformat\s+[a-z]:"
     r"|\bgit\s+(reset|clean|checkout|restore|rebase|stash|branch\s+-D|rm|switch|merge|pull)\b"
-    r"|\b(Out-File|Set-Content|Add-Content|Copy-Item|cp|copy)\b[^\n]*(\.\.[\\/]|[a-z]:[\\/])",
+    r"|\b(Out-File|Set-Content|Add-Content|Copy-Item|cp|copy)\b[^\n]*(\.\.[\\/]|[a-z]:[\\/])"
+    # > or >> to a path outside the project ($null and /dev/null are fine)
+    r"|>\s*[\"']?(\.\.[\\/]|[a-z]:[\\/]|\\\\|~|\$(?!null\b)|/(?!dev/null\b))",
     re.I)
 
 
@@ -397,7 +399,7 @@ def claude_reply(sid: str, text: str, finished: bool = False) -> dict:
         f = session_file(sid)
         s = json.loads(f.read_text("utf-8-sig"))
         stamp = datetime.now().strftime("%m/%d/%Y, %I:%M:%S %p")
-        # answer on the tab where Daniel last wrote (chat, askall or agent)
+        # answer on the tab where the user last wrote (chat, askall or agent)
         mode = next((e.get("mode") for e in reversed(s.get("log", []))
                      if e.get("kind") in ("note", "user") and e.get("mode") in ("chat", "askall", "agent")), "chat")
         s.setdefault("log", []).append({"kind": "claude", "mode": mode, "t": stamp, "text": text})

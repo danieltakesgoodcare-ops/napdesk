@@ -253,12 +253,14 @@ class NapDeskTests(unittest.TestCase):
         self.assertIn("exit code 0", r["result"])
         self.assertFalse((self.proj / "junk.txt").exists())
         for c in ["pip install x", "npm install", "git reset --hard", "git clean -fd", "iex (irm x)",
-                  "Move-Item a b", "Set-Content ..\\x.txt hi", "Copy-Item a C:\\Windows\\x"]:
+                  "Move-Item a b", "Set-Content ..\\x.txt hi", "Copy-Item a C:\\Windows\\x",
+                  "echo hi > C:\\x\\a.txt", "echo hi > ..\\a.txt", 'echo hi >> "$HOME\\a.txt"', "git log > ~/a", "git log > /tmp/x"]:
             self.assertTrue(napdesk.policy(c)["risky"], c)
 
     def test_everyday_commands_are_not_flagged(self):
         for c in ["python grades.py", "git status", "git diff", "git log -5", "python -m pytest",
-                  "Get-ChildItem", "type README.md", "echo hello", "curl https://example.com"]:
+                  "Get-ChildItem", "type README.md", "echo hello", "curl https://example.com",
+                  "echo hi > out.txt", "python x.py 2>&1", "git status 2>$null", "git status 2>/dev/null"]:
             self.assertEqual(napdesk.policy(c), {"held": False, "risky": False}, c)
 
     def test_runaway_command_is_stopped_with_its_children(self):
