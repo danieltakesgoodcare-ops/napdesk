@@ -162,7 +162,7 @@
     <input type="text" class="grow" id="workspace" placeholder="Project folder, e.g. C:\Users\you\Projects\my-app">
     <button id="pickFolder">Pick folder</button>
     <label class="chk"><input type="checkbox" id="autoWrite"> Auto-approve file edits</label>
-    <label class="chk"><input type="checkbox" id="autoRun"> Auto-approve commands</label>
+    <label class="chk"><input type="checkbox" id="autoRun"> Auto-approve safe commands</label>
   </div>
 
   <section class="pane active" id="pane-chat"></section>
@@ -444,7 +444,7 @@ const AGENT_TOOLS = [
   { type: "function", function: { name: "run_command", description: "Run a PowerShell command inside the project folder (for tests, builds, running scripts, git status). Returns the output.", parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } } },
 ];
 const TOOL_NAMES = AGENT_TOOLS.map((t) => t.function.name);
-// Which commands always ask (delete, install, reset...) or are held (publish, send) is
+// Which commands may run without a click, and which are held (publish, send), is
 // decided by Nap Desk itself (/policy), so there's one list in one place.
 function agentSystem(root) {
   return `You are a careful coding agent working on a Windows computer in the project folder: ${root}
@@ -531,7 +531,7 @@ async function runAgent(text, files = []) {
         }
         const needs = risky || (name === "write_file" && !$("#autoWrite").checked) || (name === "run_command" && !$("#autoRun").checked);
         let ok = true;
-        if (needs) { e.status = "waiting"; setToolStatus(card, e); ok = await approve(card, name === "write_file" ? `Write ${args.path}?` : risky ? `This deletes, installs or resets things and can't be undone from a backup. Run it?` : `Run this command?`); }
+        if (needs) { e.status = "waiting"; setToolStatus(card, e); ok = await approve(card, name === "write_file" ? `Write ${args.path}?` : risky ? `This can change or delete things that Undo can't bring back. Run it?` : `Run this command?`); }
         if (!ok) { e.status = "skipped"; result = "The user skipped this. Ask them or try another way."; }
         else {
           e.status = "running"; setToolStatus(card, e);

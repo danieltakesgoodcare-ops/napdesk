@@ -217,26 +217,22 @@ PUBLISH = re.compile(
     r"|\b(curl|curl\.exe)\b[^\n]*\s(-d|--data\S*|-F|--form\S*|-T|--upload-file|--json)\b",
     re.I)
 
-# These always need a click on Approve, even with auto-approve on, because a
-# file backup can't undo them (delete, move, kill, install, reset...). The
+# With auto-approve on, only these run without a click: they just look, or run the
+# project's tests. Everything else asks, because any script can delete files. The
 # server enforces this too, so the page can't skip it by mistake.
-ALWAYS_ASK = re.compile(
-    r"\b(Remove-Item|rm|del|erase|rmdir|rd|ri|Clear-Content|Clear-RecycleBin|Move-Item|mv|move|"
-    r"Rename-Item|Format-Volume|Stop-Process|kill|taskkill|shutdown|Restart-Computer|"
-    r"Set-ExecutionPolicy|reg|Set-ItemProperty|New-ItemProperty|winget|choco|scoop|Install-Module|"
-    r"Install-Package|Uninstall-\w+|pip|pip3|npm|npx|pnpm|yarn|Invoke-Expression|iex|Start-Process|"
-    r"icacls|takeown|attrib|robocopy)\b"
-    r"|\bformat\s+[a-z]:"
-    r"|\bgit\s+(reset|clean|checkout|restore|rebase|stash|branch\s+-D|rm|switch|merge|pull)\b"
-    r"|\b(Out-File|Set-Content|Add-Content|Copy-Item|cp|copy)\b[^\n]*(\.\.[\\/]|[a-z]:[\\/])"
-    # > or >> to a path outside the project ($null and /dev/null are fine)
-    r"|>\s*[\"']?(\.\.[\\/]|[a-z]:[\\/]|\\\\|~|\$(?!null\b)|/(?!dev/null\b))",
-    re.I)
+# shortcut: a test can still do anything, take pytest and unittest out if one ever does harm.
+SAFE = re.compile(
+    r"(git (status|diff|log|show)(?!.* --out)"     # --output writes a file
+    r"|(python|py) -m (pytest|unittest)(?!.* --)"  # --basetemp empties a folder
+    r"|ls|dir|Get-ChildItem|cat|type|Get-Content)"
+    r"(?!.*[\\/]{2})"                              # \\computer\share signs in to another computer
+    r"( [\w .,:/\\*?'\"~^+-]*)?"                   # no ; | & < > $ ( ) or line break: no second command
+    r"( 2>(&1|\$null|/dev/null))?", re.I)
 
 
 def policy(command: str) -> dict:
-    command = command or ""
-    return {"held": bool(PUBLISH.search(command)), "risky": bool(ALWAYS_ASK.search(command))}
+    command = (command or "").strip()
+    return {"held": bool(PUBLISH.search(command)), "risky": not SAFE.fullmatch(command)}
 
 
 def shell_argv(command):
@@ -274,8 +270,8 @@ def tool_run(root, command, confirmed=False, **_):
                           "review and run later. Carry on with the rest of the task.",
                 "held": True}
     if pol["risky"] and confirmed is not True:
-        return {"result": "Not run: this command deletes, moves, installs or resets things, so it "
-                          "needs the user's Approve click first.", "needs_ok": True}
+        return {"result": "Not run: this command isn't on the safe list, so it needs the user's "
+                          "Approve click first.", "needs_ok": True}
     proc = subprocess.Popen(shell_argv(command), cwd=base, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                             encoding="utf-8", errors="replace",

@@ -16,7 +16,7 @@ Nap Desk is a small app that runs on your own computer. When Claude (or any clou
 - **Attach files** (1.3): add text, code, PDFs or images to a message with 📎 Attach, drag and drop, or paste a screenshot. Images go to a model that can see them. PDFs need the free `pypdf` package (`pip install pypdf`).
 - **Code agent**: a local model works in a project folder you pick. It can list, read and search files, write files and run commands.
   - Edits are backed up first, and **Undo this session's file changes** puts the originals back.
-  - Risky commands (delete, move, install, reset) wait for you to click **Approve**.
+  - With auto-approve on, only commands that look at files, check git or run your tests run by themselves. Everything else waits for you to click **Approve**, because any script can delete files.
   - Commands that publish or send things (git push, uploads, deploys, email) never run in Nap Desk. They're held for your cloud assistant to review.
 - **Notes for Claude**: leave a note on a session ("check this change, I'm not sure it's right").
 - **Saved sessions**: each session is saved to `ClaudeQueue\sessions\` as a `.md` file you can read and a `.json` copy for the app, marked `status: needs-claude-check`.

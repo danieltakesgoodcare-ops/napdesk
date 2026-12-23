@@ -259,10 +259,26 @@ class NapDeskTests(unittest.TestCase):
                   "echo hi > C:\\x\\a.txt", "echo hi > ..\\a.txt", 'echo hi >> "$HOME\\a.txt"', "git log > ~/a", "git log > /tmp/x"]:
             self.assertTrue(napdesk.policy(c)["risky"], c)
 
-    def test_everyday_commands_are_not_flagged(self):
-        for c in ["python grades.py", "git status", "git diff", "git log -5", "python -m pytest",
-                  "Get-ChildItem", "type README.md", "echo hello", "curl https://example.com",
-                  "echo hi > out.txt", "python x.py 2>&1", "git status 2>$null", "git status 2>/dev/null"]:
+    def test_a_delete_hidden_in_python_needs_confirmation(self):
+        (self.proj / "src").mkdir()
+        code, r = self.tool("run_command", command="python -c \"import shutil; shutil.rmtree('src')\"")
+        self.assertTrue(r.get("needs_ok"))
+        self.assertTrue((self.proj / "src").exists())
+
+    def test_commands_not_on_the_safe_list_need_confirmation(self):
+        for c in ["[IO.Directory]::Delete('src',$true)", "(Get-ChildItem *.py).Delete()", "powershell -EncodedCommand AAAA",
+                  "node -e \"require('fs').rmSync('src')\"", "python grades.py", "curl https://example.com", "echo hi > out.txt",
+                  "ls; rm x", "ls | rm", "ls & del x", "ls\nrm x", "ls\rrm x", "cat $(rm x)", "cat `rm x`", "lsx", "",
+                  "git diff --output main.py", "git log --output=main.py",  # these write a file
+                  "python -m pytest --basetemp src",  # this empties a folder
+                  r"cat \\host\share\x", "cat //host/share/x"]:  # these sign in to another computer
+            self.assertTrue(napdesk.policy(c)["risky"], c)
+
+    def test_safe_commands_are_not_flagged(self):
+        for c in ["git status", "git diff", "git diff --stat HEAD~1", "git log -5", "git log --oneline -5", "git show HEAD:src/app.py",
+                  "python -m pytest", "python -m pytest -q tests/test_a.py::test_b", "python -m unittest discover -s tests",
+                  "Get-ChildItem", "Get-ChildItem -Recurse -Filter *.py", "ls src", "dir", "type README.md", 'cat "my notes.txt"',
+                  "python -m pytest 2>&1", "git status 2>$null", "git status 2>/dev/null"]:
             self.assertEqual(napdesk.policy(c), {"held": False, "risky": False}, c)
 
     def test_runaway_command_is_stopped_with_its_children(self):
