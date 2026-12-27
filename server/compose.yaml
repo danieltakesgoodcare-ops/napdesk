@@ -1,0 +1,59 @@
+# Nap Desk on your home server: open day and night, used from the browser of any device, so your laptop does none of the work.
+# TrueNAS: Apps, Discover Apps, the three dots, Install via YAML, name it napdesk, paste this.
+# Any other computer with Docker (Linux, Windows, Mac): save it as compose.yaml, run  docker compose up -d , then  docker compose logs door
+# The door's log shows a Tailscale link the first time: open it. Then Nap Desk is at https://napdesk.<your tailnet>.ts.net, only for your own devices.
+# No port is opened at home. The code is pulled from GitHub at start, so a restart gets the newest Nap Desk.
+#
+# Change these if you like:
+#   napdesk > TZ        your time zone, such as America/Phoenix.
+#   ai > MODEL          another model from ollama.com. qwen3:8b needs about 6 GB of memory. Add more later from Nap Desk's Models tab.
+#   ai > deploy         take away the # when the server has an NVIDIA card. Answers then come much faster.
+#   door > TS_AUTHKEY   optional: paste a reusable Tailscale auth key to skip the one-time link and survive restarts on its own.
+services:
+  napdesk:
+    image: python:3.13-slim
+    restart: unless-stopped
+    init: true
+    security_opt: ["no-new-privileges:true"]
+    networks: [inside]
+    volumes: ["data:/data"]
+    environment: {NAPDESK_BIND: 0.0.0.0, NAPDESK_PORT: "8765", NAPDESK_HOME: /data, NAPDESK_OLLAMA: "http://ai:11434", NAPDESK_ALLOWED_HOST: "napdesk.tailb9a0a5.ts.net", HOME: /data, TZ: America/Phoenix}
+    command: ["python3", "/start.py"]
+    configs: [{source: start, target: /start.py}]
+  ai:
+    image: ollama/ollama:0.40.25
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "-c", "ollama serve & until ollama list >/dev/null 2>&1; do sleep 1; done; ollama pull $$MODEL; wait"]
+    networks: [inside]
+    volumes: ["models:/root/.ollama"]
+    environment: {MODEL: "qwen3:8b", OLLAMA_CONTEXT_LENGTH: "8192", OLLAMA_NUM_PARALLEL: "1", OLLAMA_MAX_LOADED_MODELS: "1", OLLAMA_KV_CACHE_TYPE: q8_0}
+    # deploy: {resources: {reservations: {devices: [{driver: nvidia, count: 1, capabilities: [gpu]}]}}}
+  door:
+    image: tailscale/tailscale:v1.106.6
+    restart: unless-stopped
+    networks: [inside]
+    volumes: ["door:/var/lib/tailscale"]
+    configs: [{source: door, target: /etc/serve.json}]
+    environment: {TS_HOSTNAME: napdesk, TS_STATE_DIR: /var/lib/tailscale, TS_SERVE_CONFIG: /etc/serve.json, TS_USERSPACE: "true", TS_AUTH_ONCE: "true", TS_BOOT_TIMEOUT: "1h"}
+    # To skip the one-time link, add:  TS_AUTHKEY: "tskey-auth-..."
+networks: {inside: {}}
+volumes: {data: {}, models: {}, door: {}}
+configs:
+  door:
+    content: |
+      { "TCP": { "443": { "HTTPS": true } }, "Web": { "$${TS_CERT_DOMAIN}:443": { "Handlers": { "/": { "Proxy": "http://napdesk:8765" } } } } }
+  start:
+    content: |
+      # Runs first inside the container: pulls the newest server-edition Nap Desk from GitHub and starts it.
+      import os, runpy, urllib.request
+      BASE = "https://raw.githubusercontent.com/danieltakesgoodcare-ops/napdesk/home-server/"
+      os.makedirs("/app", exist_ok=True)
+      for f in ("napdesk.py", "index.html"):
+          try:
+              urllib.request.urlretrieve(BASE + f, "/app/" + f)
+          except Exception as e:
+              if not os.path.exists("/app/" + f):
+                  raise
+              print("Using the copy from last time for", f, "-", e)
+      os.chdir("/app")
+      runpy.run_path("/app/napdesk.py", run_name="__main__")
