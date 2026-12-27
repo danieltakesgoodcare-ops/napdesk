@@ -61,6 +61,15 @@ Settings (environment variables): `NAPDESK_PORT` (default 8765, moves to the nex
 
 Nap Desk works on macOS and Linux too (run `python3 napdesk.py`); the queue worker is Windows-only.
 
+## Run it on a home server (self-hosted edition)
+
+Nap Desk can run on a home server instead of your computer, reachable from every device in your browser over [Tailscale](https://tailscale.com) — your main machine does none of the AI work.
+
+- **TrueNAS:** Apps -> Discover Apps -> the three dots -> Install via YAML, name it `napdesk`, paste [server/compose.yaml](server/compose.yaml).
+- **Any Docker host:** save `server/compose.yaml`, run `docker compose up -d`, then `docker compose logs door` and open the Tailscale link once.
+
+Then Nap Desk is at `https://napdesk.<your tailnet>.ts.net`, private to your own devices. The compose bundles a local Ollama and pulls the app from the `home-server` branch at start. Server-edition settings: `NAPDESK_BIND` (bind address), `NAPDESK_OLLAMA` (Ollama URL), `NAPDESK_ALLOWED_HOST` (a Tailscale hostname to accept behind the proxy). All default to the safe localhost-only behavior.
+
 ## Tests
 
 ```
