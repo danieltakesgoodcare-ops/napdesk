@@ -25,12 +25,17 @@ from pathlib import Path
 
 VERSION = "1.3"
 PORT = int(os.environ.get("NAPDESK_PORT", "8765"))
+ALLOWED_HOSTS = {"127.0.0.1", "localhost"}  # opt-in remote access: add a Tailscale host below
+BIND = os.environ.get("NAPDESK_BIND", "127.0.0.1")  # 0.0.0.0 inside a container, behind a Tailscale proxy
+_extra_host = os.environ.get("NAPDESK_ALLOWED_HOST", "").strip().lower()
+if _extra_host:
+    ALLOWED_HOSTS.add(_extra_host)
 HERE = Path(__file__).resolve().parent
 QUEUE = Path(os.environ.get("NAPDESK_HOME") or (Path.home() / "ClaudeQueue"))
 SESSIONS = QUEUE / "sessions"
 COMPLETED = QUEUE / "completed" / "sessions"   # sessions Claude has finished with
 CLAUDE_STATUS = QUEUE / "claude-status.json"   # Claude writes this after each check
-OLLAMA = "http://127.0.0.1:11434"
+OLLAMA = os.environ.get("NAPDESK_OLLAMA") or "http://127.0.0.1:11434"
 TOKEN = secrets.token_hex(16)
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".idea", ".vs"}
 MAX_READ = 120_000
@@ -554,8 +559,8 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _host_ok(self):
-        host = (self.headers.get("Host") or "").split(":")[0]
-        return host in ("127.0.0.1", "localhost")
+        host = (self.headers.get("Host") or "").split(":")[0].lower()
+        return host in ALLOWED_HOSTS
 
     def _json(self, obj, code=200):
         body = json.dumps(obj).encode()
@@ -729,7 +734,7 @@ def start_server():
     last = None
     for port in range(PORT, PORT + 11):
         try:
-            return NapServer(("127.0.0.1", port), Handler), port
+            return NapServer((BIND, port), Handler), port
         except OSError as e:
             last = e
             log.warning("Port %s is busy (%s), trying the next one", port, e)
