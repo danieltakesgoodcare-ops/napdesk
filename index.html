@@ -117,6 +117,17 @@
   .auto-table .hint { grid-column: 2; font-size: 12px; margin-top: -6px; }
   .spin { display: inline-block; width: 10px; height: 10px; border: 2px solid var(--dim); border-top-color: transparent; border-radius: 50%; animation: s .8s linear infinite; }
   @keyframes s { to { transform: rotate(360deg); } }
+  #queueBox button { width: auto; flex: 1; }
+  #queueBox .ghost { flex: 0 0 auto; background: transparent; color: var(--muted, #9aa); }
+  .qlist { margin-top: 8px; display: flex; flex-direction: column; gap: 5px; max-height: 240px; overflow: auto; }
+  .qrow { display: flex; align-items: center; gap: 6px; font-size: 12px; border: 1px solid var(--line); border-radius: 7px; padding: 5px 7px; }
+  .qrow .qp { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+  .qrow .qdel { flex: 0 0 auto; padding: 0 6px; border-radius: 999px; font-size: 12px; line-height: 18px; }
+  .qbadge { flex: 0 0 auto; font-size: 10px; text-transform: uppercase; letter-spacing: .04em; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--line); }
+  .qbadge.pending { opacity: .7; }
+  .qbadge.running { background: #1d4ed8; color: #fff; border-color: #1d4ed8; }
+  .qbadge.done { background: #15803d; color: #fff; border-color: #15803d; }
+  .qbadge.error { background: #b91c1c; color: #fff; border-color: #b91c1c; }
 </style>
 </head>
 <body>
@@ -134,6 +145,17 @@
     <textarea id="noteText" placeholder="e.g. Check the agent's change to grades.py, I'm not sure it's right"></textarea>
     <button id="addNote">Send to Claude</button>
     <div class="hint">Claude checks Nap Desk every 2 hours and answers right here in this session.</div>
+  </div>
+  <div class="note-box" id="queueBox">
+    <label for="queueText">Auto-queue <span id="queueState" class="hint" style="font-weight:400"></span></label>
+    <textarea id="queueText" placeholder="One prompt per line. They run one at a time — the next starts when the one before it finishes."></textarea>
+    <div style="display:flex;gap:6px;flex-wrap:wrap">
+      <button id="queueAdd">Add to queue</button>
+      <button id="queueToggle" class="ghost">Pause</button>
+      <button id="queueClear" class="ghost">Clear done</button>
+    </div>
+    <div class="qlist" id="qlist"></div>
+    <div class="hint">Runs on the server's local model even with this page closed. Answers are kept here; click one to copy.</div>
   </div>
 </aside>
 
@@ -820,6 +842,45 @@ $("#addNote").onclick = () => {
   log({ kind: "note", mode: tab, text: t }); addMsg(tab, "note", "Note for Claude · " + now(), t);
   $("#noteText").value = ""; save();
 };
+
+// ---- Auto-queue: prompts run one at a time on the server's local model ----
+function qModel() { return $("#chatModel")?.value || undefined; }
+async function queueRefresh() {
+  let d;
+  try { d = await api("/queue/list"); } catch (e) { return; }
+  $("#queueState").textContent = d.running ? "" : "· paused";
+  $("#queueToggle").textContent = d.running ? "Pause" : "Resume";
+  const list = $("#qlist"); list.textContent = "";
+  for (const it of d.items) {
+    const row = document.createElement("div"); row.className = "qrow";
+    const b = document.createElement("span"); b.className = "qbadge " + it.status; b.textContent = it.status;
+    const p = document.createElement("span"); p.className = "qp"; p.textContent = it.prompt;
+    p.title = it.status === "error" ? ("Error: " + it.error) : (it.answer || it.prompt);
+    p.onclick = async () => {
+      const text = it.answer || it.error || it.prompt;
+      try { await navigator.clipboard.writeText(text); setStatus("Copied the answer"); } catch (e) {}
+    };
+    const x = document.createElement("button"); x.className = "qdel"; x.textContent = "✕"; x.title = "Remove";
+    x.onclick = async (e) => { e.stopPropagation();
+      try { await api("/queue/remove", { id: it.id }); queueRefresh(); }
+      catch (err) { setStatus(err.message); } };
+    row.append(b, p); if (it.status !== "running") row.append(x);
+    list.append(row);
+  }
+}
+$("#queueAdd").onclick = async () => {
+  const lines = $("#queueText").value.split("\n").map((s) => s.trim()).filter(Boolean);
+  if (!lines.length) return;
+  for (const line of lines) { try { await api("/queue/add", { prompt: line, model: qModel() }); } catch (e) { setStatus(e.message); } }
+  $("#queueText").value = ""; queueRefresh();
+};
+$("#queueToggle").onclick = async () => {
+  const paused = $("#queueToggle").textContent === "Resume";
+  await api(paused ? "/queue/run" : "/queue/pause"); queueRefresh();
+};
+$("#queueClear").onclick = async () => { await api("/queue/clear", { which: "finished" }); queueRefresh(); };
+queueRefresh();
+setInterval(queueRefresh, 4000);
 
 newSession();
 loadModels();

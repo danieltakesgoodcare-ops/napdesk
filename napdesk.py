@@ -23,7 +23,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.3"
+VERSION = "1.4"
 PORT = int(os.environ.get("NAPDESK_PORT", "8765"))
 ALLOWED_HOSTS = {"127.0.0.1", "localhost"}  # opt-in remote access: add a Tailscale host below
 BIND = os.environ.get("NAPDESK_BIND", "127.0.0.1")  # 0.0.0.0 inside a container, behind a Tailscale proxy
@@ -551,6 +551,156 @@ def pick_folder():
         return ""
 
 
+# ---------- auto-queue: prompts run one at a time, next starts when the last finishes ----------
+AUTOQUEUE = QUEUE / "autoqueue.json"
+DEFAULT_MODEL = (os.environ.get("NAPDESK_MODEL") or "qwen3:8b").strip()
+MAX_PROMPT = 200_000          # characters
+MAX_QUEUE = 500               # items kept in the queue
+_q_lock = threading.RLock()
+_q_wake = threading.Event()
+_q_state = {"items": [], "running": True}
+_q_counter = 0
+
+_Q_PUBLIC = ("id", "prompt", "model", "status", "created", "started", "finished", "error", "answer")
+
+
+def _q_now() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _q_newid() -> str:
+    global _q_counter
+    _q_counter += 1
+    return datetime.now().strftime("%H%M%S") + "-" + str(_q_counter)
+
+
+def _q_item_public(it: dict) -> dict:
+    return {k: it.get(k, "") for k in _Q_PUBLIC}
+
+
+def q_load():
+    """Read the queue from disk at startup so it survives a restart."""
+    with _q_lock:
+        try:
+            d = json.loads(AUTOQUEUE.read_text("utf-8-sig"))
+            if isinstance(d, dict) and isinstance(d.get("items"), list):
+                _q_state["items"] = [x for x in d["items"] if isinstance(x, dict)]
+                _q_state["running"] = bool(d.get("running", True))
+                # a job that was mid-flight when we stopped goes back to pending
+                for it in _q_state["items"]:
+                    if it.get("status") == "running":
+                        it["status"] = "pending"
+                        it["started"] = ""
+        except (OSError, ValueError):
+            pass
+
+
+def _q_save():
+    try:
+        atomic_write(AUTOQUEUE, json.dumps({"items": _q_state["items"],
+                                            "running": _q_state["running"]}, indent=1))
+    except OSError as e:
+        log.warning("Could not save the auto-queue: %s", e)
+
+
+def q_add(prompt, model=None) -> dict:
+    prompt = str(prompt or "").strip()
+    if not prompt:
+        raise ValueError("Type a prompt first.")
+    if len(prompt) > MAX_PROMPT:
+        raise ValueError("That prompt is too long for the queue.")
+    m = model_name(model) if model else DEFAULT_MODEL
+    with _q_lock:
+        if len([x for x in _q_state["items"] if x.get("status") in ("pending", "running")]) >= MAX_QUEUE:
+            raise ValueError("The queue is full. Clear some finished items first.")
+        item = {"id": _q_newid(), "prompt": prompt, "model": m, "status": "pending",
+                "answer": "", "error": "", "created": _q_now(), "started": "", "finished": ""}
+        _q_state["items"].append(item)
+        _q_save()
+    _q_wake.set()
+    return {"ok": True, "item": _q_item_public(item)}
+
+
+def q_list() -> dict:
+    with _q_lock:
+        return {"running": _q_state["running"],
+                "items": [_q_item_public(it) for it in _q_state["items"]]}
+
+
+def q_remove(qid) -> dict:
+    """Drop a queued item. A job that is already running can't be removed."""
+    with _q_lock:
+        for it in _q_state["items"]:
+            if it.get("id") == qid:
+                if it.get("status") == "running":
+                    raise ValueError("That one is running now; pause the queue to stop after it.")
+                _q_state["items"].remove(it)
+                _q_save()
+                return {"ok": True}
+        raise FileNotFoundError("No such queue item.")
+
+
+def q_clear(which="finished") -> dict:
+    """Remove done + errored items ('finished'), or every item that isn't running ('all')."""
+    with _q_lock:
+        if which == "all":
+            _q_state["items"] = [it for it in _q_state["items"] if it.get("status") == "running"]
+        else:
+            _q_state["items"] = [it for it in _q_state["items"]
+                                 if it.get("status") not in ("done", "error")]
+        _q_save()
+    return {"ok": True}
+
+
+def q_set_running(on: bool) -> dict:
+    with _q_lock:
+        _q_state["running"] = bool(on)
+        _q_save()
+    if on:
+        _q_wake.set()
+    return {"ok": True, "running": bool(on)}
+
+
+def _q_run_one(prompt: str, model: str) -> str:
+    if not ensure_ollama():
+        raise RuntimeError("Ollama is not running and could not be started.")
+    body = json.dumps({"model": model, "stream": False,
+                       "messages": [{"role": "user", "content": prompt}]}).encode()
+    req = urllib.request.Request(OLLAMA + "/api/chat", data=body,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=1800) as r:
+        resp = json.loads(r.read())
+    return (resp.get("message") or {}).get("content", "") or ""
+
+
+def q_worker():
+    """One job at a time, in order. Sleeps until woken by a new item or Resume."""
+    while True:
+        _q_wake.wait(timeout=30)
+        _q_wake.clear()
+        while True:
+            with _q_lock:
+                if not _q_state["running"]:
+                    break
+                nxt = next((it for it in _q_state["items"] if it.get("status") == "pending"), None)
+                if nxt:
+                    nxt["status"] = "running"
+                    nxt["started"] = _q_now()
+                    _q_save()
+            if not nxt:
+                break
+            try:
+                ans = _q_run_one(nxt["prompt"], nxt["model"])
+                with _q_lock:
+                    nxt["answer"], nxt["status"], nxt["finished"] = ans, "done", _q_now()
+                    _q_save()
+            except Exception as e:
+                log.exception("Auto-queue item %s failed", nxt.get("id"))
+                with _q_lock:
+                    nxt["error"], nxt["status"], nxt["finished"] = str(e), "error", _q_now()
+                    _q_save()
+
+
 # ---------- web server ----------
 class Handler(BaseHTTPRequestHandler):
     sent = False  # True once a reply has started, so errors can't send a second one
@@ -634,6 +784,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(undo_session(data.get("id")))
             if self.path == "/claude/status":
                 return self._json(claude_status())
+            if self.path == "/queue/add":
+                return self._json(q_add(data.get("prompt", ""), data.get("model")))
+            if self.path == "/queue/list":
+                return self._json(q_list())
+            if self.path == "/queue/remove":
+                try:
+                    return self._json(q_remove(data.get("id")))
+                except FileNotFoundError as e:
+                    return self._json({"error": str(e)}, 404)
+            if self.path == "/queue/clear":
+                return self._json(q_clear(data.get("which", "finished")))
+            if self.path == "/queue/run":
+                return self._json(q_set_running(True))
+            if self.path == "/queue/pause":
+                return self._json(q_set_running(False))
             if self.path == "/pickfolder":
                 return self._json({"folder": pick_folder()})
             if self.path == "/file/pdf":
@@ -801,6 +966,9 @@ def main():
     except OSError:
         pass
     threading.Thread(target=ensure_ollama, daemon=True).start()
+    q_load()
+    threading.Thread(target=q_worker, daemon=True).start()
+    _q_wake.set()  # resume any jobs that were pending before a restart
     if "--no-browser" not in sys.argv:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
     log.info("Nap Desk %s started at %s", VERSION, url)
