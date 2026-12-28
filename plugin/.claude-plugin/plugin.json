@@ -1,0 +1,10 @@
+{
+  "name": "nap-desk",
+  "version": "1.0.0",
+  "description": "Let Claude check what your local models did in Nap Desk, answer inside it, and hand bulk work back to them",
+  "author": { "name": "danieltakesgoodcare-ops" },
+  "homepage": "https://github.com/danieltakesgoodcare-ops/napdesk",
+  "repository": "https://github.com/danieltakesgoodcare-ops/napdesk",
+  "license": "MIT",
+  "keywords": ["ollama", "local-models", "queue", "usage-limit"]
+}

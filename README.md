@@ -61,6 +61,17 @@ Settings (environment variables): `NAPDESK_PORT` (default 8765, moves to the nex
 
 Nap Desk works on macOS and Linux too (run `python3 napdesk.py`); the queue worker is Windows-only.
 
+## Claude Code plugin
+
+Two skills for [Claude Code](https://claude.com/claude-code): `check-nap-desk` checks and finishes what the local models did, `hand-to-local` lines up work for them to save usage. In Claude Code:
+
+```
+/plugin marketplace add danieltakesgoodcare-ops/napdesk
+/plugin install nap-desk@napdesk
+```
+
+The plugin only holds instructions. Nap Desk itself is installed as described above.
+
 ## Tests
 
 ```

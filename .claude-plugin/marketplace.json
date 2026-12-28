@@ -1,0 +1,12 @@
+{
+  "name": "napdesk",
+  "owner": { "name": "danieltakesgoodcare-ops" },
+  "metadata": { "description": "Claude Code plugin for Nap Desk, the local-AI app for when your cloud AI is out of usage" },
+  "plugins": [
+    {
+      "name": "nap-desk",
+      "source": "./plugin",
+      "description": "Let Claude check what your local models did in Nap Desk, answer inside it, and hand bulk work back to them"
+    }
+  ]
+}
