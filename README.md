@@ -21,6 +21,12 @@ Nap Desk is a small app that runs on your own computer. When Claude (or any clou
 - **Notes for Claude**: leave a note on a session ("check this change, I'm not sure it's right").
 - **Saved sessions**: each session is saved to `ClaudeQueue\sessions\` as a `.md` file you can read and a `.json` copy for the app, marked `status: needs-claude-check`.
 
+## Make it better with a shared brain
+
+Let your AIs keep notes in one folder and open it in Obsidian, so a local model can take over where your cloud AI stopped: [the use case, step by step](docs/obsidian-brain.md).
+
+More of my projects: [DAJ](https://danieltakesgoodcare-ops.github.io/daj/), a study app with its own local AI, [Strike Notes](https://danieltakesgoodcare-ops.github.io/strike-notes/about.html), a free notes app, and [what I built with AI in 2026](https://github.com/danieltakesgoodcare-ops/ai-lab-2026).
+
 ## How it works
 
 ```
