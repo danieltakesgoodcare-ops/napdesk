@@ -8,6 +8,12 @@ Nap Desk is a small app that runs on your own computer. When Claude (or any clou
 
 ![Nap Desk](docs/screenshot.png)
 
+## Two ways to use it
+
+**No home lab? Start here.** Install Nap Desk on your Windows computer. It uses the free models on that computer. [Install](#install-windows).
+
+**Got a home lab? Start here.** Nap Desk runs on a server too, with Ollama included, and you open it from any of your devices over Tailscale. Your laptop does none of the AI work. [How to set it up](https://github.com/danieltakesgoodcare-ops/napdesk/tree/home-server#run-it-on-a-home-server-self-hosted-edition).
+
 ## What it does
 
 - **Chat**: talk to a local model. Leave the model box on **Auto** and Nap Desk picks one for each message (a code model for code, a vision model for pictures, a fast one for short questions, a bigger one for hard ones), or pick one yourself.
