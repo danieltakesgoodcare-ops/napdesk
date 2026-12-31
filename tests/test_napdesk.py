@@ -113,6 +113,8 @@ class NapDeskTests(unittest.TestCase):
     def test_page_has_token_and_host_check(self):
         with urllib.request.urlopen(self.url + "/") as r:
             html = r.read().decode()
+            self.assertEqual(r.headers["X-Frame-Options"], "DENY")  # no other website can show it and trick you into a click
+            self.assertIn("frame-ancestors 'none'", r.headers["Content-Security-Policy"])
         self.assertIn(napdesk.TOKEN, html)
         self.assertNotIn("__TOKEN__", html)
         code, _ = self.post("/models", {}, host="evil.example")
@@ -135,6 +137,13 @@ class NapDeskTests(unittest.TestCase):
             self.assertEqual(e.code, 413)
         except (ConnectionError, urllib.error.URLError):
             pass  # server refused and closed: also fine
+
+    def test_reading_outside_the_project_asks(self):
+        for c in (r"type C:\Users\me\secret.txt", "cat /etc/passwd", "cat ../other/key", r"dir ..", "cat ~/.ssh/id_rsa",
+                  r'Get-Content "D:\x.txt"', r"cat src\..\..\x", r"git diff --no-index a C:\x"):
+            self.assertTrue(napdesk.policy(c)["risky"], c)
+        for c in ("git diff main..dev", "git show HEAD~2", "dir /b", r"type src\main.py", "cat src/main.py", "ls", "python -m pytest tests/unit", "git status"):
+            self.assertFalse(napdesk.policy(c)["risky"], c)
 
     # ---- models and chat ----
     def test_models(self):

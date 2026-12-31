@@ -235,9 +235,15 @@ SAFE = re.compile(
     r"( 2>(&1|\$null|/dev/null))?", re.I)
 
 
+# A path that leaves the project folder: C:\..., /etc/..., ~ or ..  Reading there needs a click too.
+# "main..dev", "HEAD~2" and switches like /b are fine.
+OUTSIDE = re.compile(r"""(?:^|[\s'"=])(?:[A-Za-z]:|~|[\\/](?![A-Za-z](?:\s|$)))|(?:^|[\s'"=\\/])\.\.(?:[\\/\s'"]|$)""")
+
+
 def policy(command: str) -> dict:
     command = (command or "").strip()
-    return {"held": bool(PUBLISH.search(command)), "risky": not SAFE.fullmatch(command)}
+    return {"held": bool(PUBLISH.search(command)),
+            "risky": not SAFE.fullmatch(command) or bool(OUTSIDE.search(command))}
 
 
 def shell_argv(command):
@@ -703,6 +709,7 @@ def q_worker():
 
 # ---------- web server ----------
 class Handler(BaseHTTPRequestHandler):
+    timeout = 120  # a connection that goes silent is closed
     sent = False  # True once a reply has started, so errors can't send a second one
 
     def log_message(self, *a):
@@ -731,6 +738,11 @@ class Handler(BaseHTTPRequestHandler):
             self.sent = True
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            # No other website may show Nap Desk inside itself and trick you into clicking Approve.
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -741,7 +753,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not found"}, 404)
 
     def do_POST(self):
-        if not self._host_ok() or self.headers.get("X-Token") != TOKEN:
+        if not self._host_ok() or not secrets.compare_digest((self.headers.get("X-Token") or "").encode(), TOKEN.encode()):
             return self._json({"error": "not allowed"}, 403)
         try:
             n = int(self.headers.get("Content-Length") or 0)
