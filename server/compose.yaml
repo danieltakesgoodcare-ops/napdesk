@@ -17,7 +17,8 @@ services:
     security_opt: ["no-new-privileges:true"]
     networks: [inside]
     volumes: ["data:/data"]
-    environment: {NAPDESK_BIND: 0.0.0.0, NAPDESK_PORT: "8765", NAPDESK_HOME: /data, NAPDESK_OLLAMA: "http://ai:11434", NAPDESK_ALLOWED_HOST: "napdesk.tailb9a0a5.ts.net", HOME: /data, TZ: America/Phoenix}
+    # Put your own Tailscale name in place of YOUR-TAILNET (Tailscale admin page, DNS).
+    environment: {NAPDESK_BIND: 0.0.0.0, NAPDESK_PORT: "8765", NAPDESK_HOME: /data, NAPDESK_OLLAMA: "http://ai:11434", NAPDESK_ALLOWED_HOST: "napdesk.YOUR-TAILNET.ts.net", HOME: /data, TZ: America/Phoenix}
     command: ["python3", "/start.py"]
     configs: [{source: start, target: /start.py}]
   ai:
