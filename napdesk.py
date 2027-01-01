@@ -159,24 +159,32 @@ def tool_read(root, path, **_):
 
 
 def tool_search(root, pattern, **_):
-    base = Path(root).resolve()
+    base = inside(root, ".")
     try:
         rx = re.compile(pattern, re.I)
     except re.error:
         rx = re.compile(re.escape(pattern), re.I)
     hits, scanned = [], 0
     for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        dp = Path(dirpath)
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in SKIP_DIRS and not (dp / d).is_symlink()
+            and ((dp / d).resolve() == base or base in (dp / d).resolve().parents)
+        ]
         for f in filenames:
-            fp = Path(dirpath) / f
+            fp = dp / f
             scanned += 1
             if scanned > MAX_SEARCH_FILES:
                 return ("\n".join(hits) + "\n" if hits else "") + \
                     f"... (stopped after {MAX_SEARCH_FILES} files; search a smaller folder or a more exact pattern)"
             try:
-                if fp.stat().st_size > 1_000_000:
+                rp = fp.resolve()
+                if fp.is_symlink() or (rp != base and base not in rp.parents):
                     continue
-                raw = fp.read_bytes()
+                if rp.stat().st_size > 1_000_000:
+                    continue
+                raw = rp.read_bytes()
                 if b"\0" in raw[:4096]:  # skip binary files
                     continue
                 for i, line in enumerate(raw.decode("utf-8", errors="ignore").splitlines(), 1):
@@ -190,12 +198,16 @@ def tool_search(root, pattern, **_):
 
 
 def tool_write(root, path, content, session="", **_):
+    base = inside(root, ".")
     p = inside(root, path)
+    rel_parts = p.relative_to(base).parts
+    if any(part.lower() == ".git" for part in rel_parts):
+        raise ValueError("Refused: cannot write inside .git/.")
     existed = p.is_file()
     backup = ""
     if existed and session:
         bdir = SESSIONS / f"{safe_id(session)}_backups"
-        b = bdir / Path(root).resolve().name / p.relative_to(Path(root).resolve())
+        b = bdir / base.name / p.relative_to(base)
         if not b.exists():  # keep the ORIGINAL from before this session
             b.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(p, b)
@@ -204,7 +216,7 @@ def tool_write(root, path, content, session="", **_):
         raise ValueError(f"{path} is a folder, not a file.")
     atomic_write(p, content if isinstance(content, str) else str(content))
     return {"result": f"{'Updated' if existed else 'Created'} {path} ({len(content)} characters).",
-            "backup": backup, "created": not existed}
+            "backup": backup, "created": not existed, "path": p.relative_to(base).as_posix()}
 
 
 # Anything that publishes or sends outside this computer never runs in Nap
@@ -235,15 +247,19 @@ SAFE = re.compile(
     r"( 2>(&1|\$null|/dev/null))?", re.I)
 
 
-# A path that leaves the project folder: C:\..., /etc/..., ~ or ..  Reading there needs a click too.
+# A path that leaves the project folder: C:\..., /etc/..., ~, .. or PowerShell PSDrives (env:, HKCU:, etc.). Reading there needs a click too.
 # "main..dev", "HEAD~2" and switches like /b are fine.
-OUTSIDE = re.compile(r"""(?:^|[\s'"=])(?:[A-Za-z]:|~|[\\/](?![A-Za-z](?:\s|$)))|(?:^|[\s'"=\\/])\.\.(?:[\\/\s'"]|$)""")
+OUTSIDE = re.compile(r"""(?:^|[\s'"=,:])(?:[A-Za-z]:|~|[\\/](?![A-Za-z](?:\s|$)))|(?:^|[\s'"=,:\\/])\.\.(?:[\\/\s'",]|$)""")
+PSDRIVE = re.compile(r"""(?i)(?:^|[\s'"=,:])(?:env|hkcu|hklm|hkcr|hku|hkcc|cert|variable|function|alias|wsman|registry|filesystem|provider):""")
 
 
 def policy(command: str) -> dict:
     command = (command or "").strip()
+    unq = re.sub(r"""['"]""", "", command)
+    safe = bool(SAFE.fullmatch(command)) and bool(SAFE.fullmatch(unq))
+    outside = bool(OUTSIDE.search(command)) or bool(OUTSIDE.search(unq)) or bool(PSDRIVE.search(command)) or bool(PSDRIVE.search(unq))
     return {"held": bool(PUBLISH.search(command)),
-            "risky": not SAFE.fullmatch(command) or bool(OUTSIDE.search(command))}
+            "risky": (not safe) or outside}
 
 
 def shell_argv(command):
@@ -494,9 +510,10 @@ def undo_session(sid: str) -> dict:
     done, problems = [], []
     for rel, info in changed.items():
         try:
+            base = inside(root, ".")
             target = inside(root, rel)
             if target.is_file():
-                keep = stash / Path(rel)
+                keep = stash / target.relative_to(base)
                 keep.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(target, keep)
             if info.get("created"):
@@ -615,7 +632,7 @@ def q_add(prompt, model=None) -> dict:
         raise ValueError("Type a prompt first.")
     if len(prompt) > MAX_PROMPT:
         raise ValueError("That prompt is too long for the queue.")
-    m = model_name(model) if model else DEFAULT_MODEL
+    m = model_name(model) if model and str(model).strip().lower() != "auto" else DEFAULT_MODEL
     with _q_lock:
         if len([x for x in _q_state["items"] if x.get("status") in ("pending", "running")]) >= MAX_QUEUE:
             raise ValueError("The queue is full. Clear some finished items first.")
@@ -724,6 +741,7 @@ class Handler(BaseHTTPRequestHandler):
         self.sent = True
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -752,8 +770,17 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._json({"error": "not found"}, 404)
 
+    def _origin_ok(self):
+        if (self.headers.get("Sec-Fetch-Site") or "").lower() == "cross-site":
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return True
+        host = (self.headers.get("Host") or "").lower()
+        return urllib.parse.urlsplit(origin).netloc.lower() == host
+
     def do_POST(self):
-        if not self._host_ok() or not secrets.compare_digest((self.headers.get("X-Token") or "").encode(), TOKEN.encode()):
+        if not self._host_ok() or not self._origin_ok() or not secrets.compare_digest((self.headers.get("X-Token") or "").encode(), TOKEN.encode()):
             return self._json({"error": "not allowed"}, 403)
         try:
             n = int(self.headers.get("Content-Length") or 0)

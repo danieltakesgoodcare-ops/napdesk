@@ -844,7 +844,7 @@ $("#addNote").onclick = () => {
 };
 
 // ---- Auto-queue: prompts run one at a time on the server's local model ----
-function qModel() { return $("#chatModel")?.value || undefined; }
+function qModel() { const v = $("#chatModel")?.value; return v && v !== "auto" ? v : undefined; }
 async function queueRefresh() {
   let d;
   try { d = await api("/queue/list"); } catch (e) { return; }
